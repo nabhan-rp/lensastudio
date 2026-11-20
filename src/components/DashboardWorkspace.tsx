@@ -36,12 +36,15 @@ import { CustomDomainPanel } from './CustomDomainPanel.tsx';
 import { KycAndRbacPanel } from './KycAndRbacPanel.tsx';
 import { QrisVerificationPanel } from './QrisVerificationPanel.tsx';
 import { WhatsappGatewayPanel } from './WhatsappGatewayPanel.tsx';
+import { FinancialSummaryWidget } from './FinancialSummaryWidget.tsx';
+import { InvoicePreviewModal } from './InvoicePreviewModal.tsx';
 import {
   AlertTriangle,
   Archive,
   CheckSquare,
   Database,
   Download,
+  Eye,
   FileText,
   FolderPlus,
   HardDrive,
@@ -155,6 +158,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   const [exportTaxMode, setExportTaxMode] = React.useState<InvoiceTaxMode>('inclusive');
   const [batchExportLoading, setBatchExportLoading] = React.useState<'' | 'pdf' | 'zip' | 'csv'>('');
   const [downloadingInvoiceId, setDownloadingInvoiceId] = React.useState<number | null>(null);
+  const [previewInvoiceBooking, setPreviewInvoiceBooking] = React.useState<Booking | null>(null);
 
   // Admin RBAC users list
   const [usersList, setUsersList] = React.useState<UserProfile[]>([]);
@@ -692,12 +696,20 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
+                              onClick={() => setPreviewInvoiceBooking(b)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <Eye className="w-3 h-3" />
+                              <span>Preview</span>
+                            </button>
+                            <button
+                              type="button"
                               disabled={downloadingInvoiceId === b.id}
                               onClick={() => handleDownloadInvoicePdf(b)}
                               className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer"
                             >
                               <FileText className="w-3 h-3" />
-                              <span>{downloadingInvoiceId === b.id ? '...' : 'Invoice PDF'}</span>
+                              <span>{downloadingInvoiceId === b.id ? '...' : 'PDF'}</span>
                             </button>
                             {b.deliveryDriveUrl && (
                               <a
@@ -859,12 +871,20 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        onClick={() => setPreviewInvoiceBooking(b)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Preview PDF</span>
+                      </button>
+                      <button
+                        type="button"
                         disabled={downloadingInvoiceId === b.id}
                         onClick={() => handleDownloadInvoicePdf(b)}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <FileText className="w-3.5 h-3.5" />
-                        <span>{downloadingInvoiceId === b.id ? '...' : 'Invoice PDF'}</span>
+                        <span>{downloadingInvoiceId === b.id ? '...' : 'Download PDF'}</span>
                       </button>
                       <button
                         type="button"
@@ -1073,6 +1093,15 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
           {/* Admin: Overview & Cross-Merchant Transactions */}
           {adminSubTab === 'overview' && (
             <div className="space-y-8">
+              <FinancialSummaryWidget
+                bookings={bookings}
+                payments={payments}
+                currency={currency}
+                language={language}
+                exportLoading={batchExportLoading}
+                onQuickBatchExport={handleBatchExportAccounting}
+              />
+
               <AnalyticsCharts
                 merchants={merchants}
                 bookings={bookings}
@@ -1119,19 +1148,29 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                             </td>
                             <td className="px-4 py-3 text-right">
                               {linkedBooking ? (
-                                <button
-                                  type="button"
-                                  disabled={downloadingInvoiceId === linkedBooking.id}
-                                  onClick={() => handleDownloadInvoicePdf(linkedBooking)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] font-mono-tabular whitespace-nowrap shrink-0 cursor-pointer"
-                                >
-                                  <FileText className="w-3 h-3" />
-                                  <span>
-                                    {downloadingInvoiceId === linkedBooking.id
-                                      ? '...'
-                                      : formatInvoiceNumber(linkedBooking)}
-                                  </span>
-                                </button>
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewInvoiceBooking(linkedBooking)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    <span>Preview</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={downloadingInvoiceId === linkedBooking.id}
+                                    onClick={() => handleDownloadInvoicePdf(linkedBooking)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] font-mono-tabular whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    <span>
+                                      {downloadingInvoiceId === linkedBooking.id
+                                        ? '...'
+                                        : formatInvoiceNumber(linkedBooking)}
+                                    </span>
+                                  </button>
+                                </div>
                               ) : (
                                 '-'
                               )}
@@ -1161,6 +1200,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
               />
               <WhatsappGatewayPanel
                 language={language}
+                merchants={merchants}
                 whatsappConfigJson={platformSettings.whatsappConfigJson}
                 onRefreshData={onRefreshData}
                 onNotifyOk={notifyOk}
@@ -1957,6 +1997,27 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
           )}
         </div>
       )}
+
+      <InvoicePreviewModal
+        booking={previewInvoiceBooking}
+        merchant={
+          previewInvoiceBooking
+            ? merchants.find((m) => m.id === previewInvoiceBooking.merchantId)
+            : undefined
+        }
+        payment={
+          previewInvoiceBooking
+            ? payments.find((p) => p.bookingId === previewInvoiceBooking.id)
+            : undefined
+        }
+        initialTaxMode={exportTaxMode}
+        language={language}
+        currency={currency}
+        onClose={() => setPreviewInvoiceBooking(null)}
+        onNotifyOk={notifyOk}
+        onNotifyErr={notifyErr}
+        onRefreshData={onRefreshData}
+      />
     </section>
   );
 };

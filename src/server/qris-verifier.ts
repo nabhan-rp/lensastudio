@@ -274,6 +274,7 @@ export async function settlePaymentAndBroadcast(input: {
           );
           await dispatchWhatsappMessage({
             bookingId: booking.id,
+            merchantId: booking.merchantId,
             recipient: booking.customerWhatsapp,
             message,
             templateKey: `booking_paid_${payment.gateway}`,

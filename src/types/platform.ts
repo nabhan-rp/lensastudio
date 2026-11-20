@@ -183,6 +183,14 @@ export type WhatsappProviderId =
   | 'baileys_selfhost'
   | 'zapo_selfhost';
 
+export type SecondaryWhatsappProviderId = Exclude<WhatsappProviderId, 'waba_official'>;
+
+export interface MerchantWhatsappOverride {
+  metaWabaEnabled: boolean;
+  secondaryProvider: SecondaryWhatsappProviderId;
+  autoFailover: boolean;
+}
+
 export type InvoiceTaxMode = 'inclusive' | 'exclusive';
 
 export interface WhatsappGatewayConfig {
@@ -193,6 +201,7 @@ export interface WhatsappGatewayConfig {
   webhookSharedSecret: string;
   messageTemplatePaid: string;
   messageTemplateReady: string;
+  merchantOverrides?: Record<number, MerchantWhatsappOverride>;
   waba_official: {
     graphApiVersion: string;
     phoneNumberId: string;

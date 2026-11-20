@@ -393,6 +393,11 @@ export const INITIAL_SEED = {
         'Halo {{customerName}}, pembayaran QRIS {{bookingCode}} sebesar {{amount}} telah diterima (PAID). Jadwal sesi: {{sessionDate}} di {{venueName}}.',
       messageTemplateReady:
         'Halo {{customerName}}, galeri foto {{bookingCode}} sudah siap di Google Drive & CDN: {{deliveryUrl}}',
+      merchantOverrides: {
+        1: { metaWabaEnabled: true, secondaryProvider: 'fonnte', autoFailover: true },
+        2: { metaWabaEnabled: false, secondaryProvider: 'wablas', autoFailover: true },
+        3: { metaWabaEnabled: true, secondaryProvider: 'baileys_selfhost', autoFailover: true },
+      },
       waba_official: {
         graphApiVersion: 'v21.0',
         phoneNumberId: '',

@@ -3,7 +3,12 @@ import {
   logNotification,
   updatePlatformSettings,
 } from '../db/repository.ts';
-import type { WhatsappGatewayConfig, WhatsappProviderId } from '../types/platform.ts';
+import type {
+  MerchantWhatsappOverride,
+  SecondaryWhatsappProviderId,
+  WhatsappGatewayConfig,
+  WhatsappProviderId,
+} from '../types/platform.ts';
 
 export function getDefaultWhatsappGatewayConfig(): WhatsappGatewayConfig {
   return {
@@ -16,6 +21,7 @@ export function getDefaultWhatsappGatewayConfig(): WhatsappGatewayConfig {
       'Halo {{customerName}}, pembayaran QRIS {{bookingCode}} sebesar {{amount}} telah diterima (PAID). Jadwal sesi: {{sessionDate}} di {{venueName}}.',
     messageTemplateReady:
       'Halo {{customerName}}, galeri foto {{bookingCode}} sudah siap di Google Drive & CDN: {{deliveryUrl}}',
+    merchantOverrides: {},
     waba_official: {
       graphApiVersion: process.env.WABA_GRAPH_VERSION || 'v21.0',
       phoneNumberId: process.env.WABA_PHONE_NUMBER_ID || '',
@@ -80,10 +86,36 @@ export function parseWhatsappGatewayConfig(rawJson?: string | null): WhatsappGat
       ? (providerCandidate as WhatsappProviderId)
       : defaults.activeProvider;
 
+    const rawOverrides = parsed.merchantOverrides && typeof parsed.merchantOverrides === 'object'
+      ? parsed.merchantOverrides
+      : {};
+    const validSecondaryIds: SecondaryWhatsappProviderId[] = [
+      'fonnte',
+      'wablas',
+      'starsender',
+      'baileys_selfhost',
+      'zapo_selfhost',
+    ];
+    const normalizedOverrides: Record<number, MerchantWhatsappOverride> = {};
+    for (const [k, v] of Object.entries(rawOverrides)) {
+      const mId = Number(k);
+      if (!Number.isFinite(mId) || !v || typeof v !== 'object') continue;
+      const entry = v as any;
+      const sec = validSecondaryIds.includes(entry.secondaryProvider)
+        ? (entry.secondaryProvider as SecondaryWhatsappProviderId)
+        : 'fonnte';
+      normalizedOverrides[mId] = {
+        metaWabaEnabled: Boolean(entry.metaWabaEnabled),
+        secondaryProvider: sec,
+        autoFailover: entry.autoFailover !== false,
+      };
+    }
+
     return {
       ...defaults,
       ...parsed,
       activeProvider,
+      merchantOverrides: normalizedOverrides,
       waba_official: { ...defaults.waba_official, ...(parsed.waba_official || {}) },
       fonnte: { ...defaults.fonnte, ...(parsed.fonnte || {}) },
       wablas: { ...defaults.wablas, ...(parsed.wablas || {}) },
@@ -132,22 +164,46 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 8500
   }
 }
 
+export function resolveMerchantWhatsappRoute(
+  config: WhatsappGatewayConfig,
+  merchantId?: number,
+  overrideProvider?: WhatsappProviderId
+): WhatsappProviderId[] {
+  if (overrideProvider) return [overrideProvider];
+  if (merchantId && config.merchantOverrides?.[merchantId]) {
+    const rule = config.merchantOverrides[merchantId];
+    if (rule.metaWabaEnabled) {
+      return rule.autoFailover
+        ? ['waba_official', rule.secondaryProvider]
+        : ['waba_official'];
+    }
+    return [rule.secondaryProvider];
+  }
+  return [config.activeProvider];
+}
+
 export async function dispatchWhatsappMessage(input: {
   recipient: string;
   message: string;
   templateKey: string;
   bookingId?: number;
+  merchantId?: number;
   overrideProvider?: WhatsappProviderId;
 }): Promise<WhatsappDispatchResult> {
   const settings = await getPlatformSettingsRecord();
   const config = parseWhatsappGatewayConfig(settings.whatsappConfigJson);
-  const provider = input.overrideProvider || config.activeProvider;
+  const routeChain = resolveMerchantWhatsappRoute(
+    config,
+    input.merchantId,
+    input.overrideProvider
+  );
+  const primaryProvider = routeChain[0];
   const target = normalizeWhatsappNumber(input.recipient, config.fonnte.countryCode || '62');
 
   if (!target) {
     const result: WhatsappDispatchResult = {
       ok: false,
-      provider,
+      provider: primaryProvider,
       recipient: input.recipient,
       status: 'failed',
       detail: 'Invalid recipient WhatsApp number.',
@@ -156,13 +212,60 @@ export async function dispatchWhatsappMessage(input: {
       bookingId: input.bookingId,
       channel: 'whatsapp',
       recipient: input.recipient || '-',
-      templateKey: `${provider}:${input.templateKey}`,
+      templateKey: `${primaryProvider}:${input.templateKey}`,
       messagePreview: `[FAILED: Invalid number] ${input.message}`,
       status: 'failed',
     });
     return result;
   }
 
+  let finalResult: WhatsappDispatchResult | null = null;
+  for (let idx = 0; idx < routeChain.length; idx += 1) {
+    const provider = routeChain[idx];
+    const attemptResult = await sendViaSingleWhatsappProvider(provider, config, target, input.message);
+
+    await logNotification({
+      bookingId: input.bookingId,
+      channel: 'whatsapp',
+      recipient: `+${target}`,
+      templateKey: `${provider}:${input.templateKey}`,
+      messagePreview: `[${provider.toUpperCase()} · ${attemptResult.status.toUpperCase()}${
+        idx > 0 ? ' · FAILOVER' : ''
+      }] ${input.message}`,
+      status: attemptResult.status,
+    });
+
+    finalResult =
+      idx > 0 && attemptResult.ok
+        ? {
+            ...attemptResult,
+            detail: `Auto-failover from ${routeChain[0]} succeeded via ${provider}: ${attemptResult.detail}`,
+          }
+        : attemptResult;
+
+    if (attemptResult.ok) {
+      return finalResult;
+    }
+  }
+
+  return (
+    finalResult || {
+      ok: false,
+      provider: primaryProvider,
+      recipient: target,
+      status: 'failed',
+      detail: 'No WhatsApp gateway route succeeded.',
+    }
+  );
+}
+
+async function sendViaSingleWhatsappProvider(
+  provider: WhatsappProviderId,
+  config: WhatsappGatewayConfig,
+  target: string,
+  messageText: string
+): Promise<WhatsappDispatchResult> {
+  const input = { message: messageText };
   let dispatchResult: WhatsappDispatchResult;
 
   try {
@@ -409,15 +512,6 @@ export async function dispatchWhatsappMessage(input: {
         : err?.message || `Failed calling ${provider} gateway.`,
     };
   }
-
-  await logNotification({
-    bookingId: input.bookingId,
-    channel: 'whatsapp',
-    recipient: `+${target}`,
-    templateKey: `${provider}:${input.templateKey}`,
-    messagePreview: `[${provider.toUpperCase()} · ${dispatchResult.status.toUpperCase()}] ${input.message}`,
-    status: dispatchResult.status,
-  });
 
   return dispatchResult;
 }

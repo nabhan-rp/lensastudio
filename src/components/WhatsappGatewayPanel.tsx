@@ -1,10 +1,18 @@
 import React from 'react';
-import { AppLanguage, WhatsappGatewayConfig, WhatsappProviderId } from '../types/platform.ts';
+import {
+  AppLanguage,
+  Merchant,
+  MerchantWhatsappOverride,
+  SecondaryWhatsappProviderId,
+  WhatsappGatewayConfig,
+  WhatsappProviderId,
+} from '../types/platform.ts';
 import { getFirebaseIdToken } from '../lib/firebase.ts';
 import {
   Activity,
   Copy,
   Download,
+  GitBranch,
   MessageCircle,
   Save,
   Send,
@@ -14,6 +22,7 @@ import {
 
 interface WhatsappGatewayPanelProps {
   language: AppLanguage;
+  merchants?: Merchant[];
   whatsappConfigJson: string;
   onRefreshData: () => Promise<void>;
   onNotifyOk: (msg: string) => void;
@@ -30,6 +39,7 @@ const DEFAULT_WA_CONFIG: WhatsappGatewayConfig = {
     'Halo {{customerName}}, pembayaran QRIS {{bookingCode}} sebesar {{amount}} telah diterima (PAID). Jadwal sesi: {{sessionDate}} di {{venueName}}.',
   messageTemplateReady:
     'Halo {{customerName}}, galeri foto {{bookingCode}} sudah siap di Google Drive & CDN: {{deliveryUrl}}',
+  merchantOverrides: {},
   waba_official: {
     graphApiVersion: 'v21.0',
     phoneNumberId: '',
@@ -69,6 +79,7 @@ function parseWaUiConfig(raw?: string): WhatsappGatewayConfig {
     return {
       ...DEFAULT_WA_CONFIG,
       ...p,
+      merchantOverrides: p.merchantOverrides || {},
       waba_official: { ...DEFAULT_WA_CONFIG.waba_official, ...(p.waba_official || {}) },
       fonnte: { ...DEFAULT_WA_CONFIG.fonnte, ...(p.fonnte || {}) },
       wablas: { ...DEFAULT_WA_CONFIG.wablas, ...(p.wablas || {}) },
@@ -86,6 +97,7 @@ function parseWaUiConfig(raw?: string): WhatsappGatewayConfig {
 
 export const WhatsappGatewayPanel: React.FC<WhatsappGatewayPanelProps> = ({
   language,
+  merchants = [],
   whatsappConfigJson,
   onRefreshData,
   onNotifyOk,
@@ -806,6 +818,147 @@ export const WhatsappGatewayPanel: React.FC<WhatsappGatewayPanelProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Per-Merchant Meta WABA vs Secondary Provider Routing */}
+      {merchants.length > 0 && (
+        <div className="border-t border-[var(--border-hairline)] pt-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2 font-display text-sm font-semibold text-[var(--text-primary)]">
+                <GitBranch className="w-4 h-4 text-[var(--accent-primary)]" />
+                <span>
+                  {language === 'id'
+                    ? 'Routing WhatsApp per Merchant (Meta WABA vs Provider Sekunder)'
+                    : 'Per-Merchant WhatsApp Routing (Meta WABA vs. Secondary Providers)'}
+                </span>
+              </div>
+              <p className="text-[var(--text-muted)]">
+                Independently toggle Official Meta WABA per studio branch and configure its secondary or failover gateway.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{saving ? 'Saving...' : 'Save Merchant Routing'}</span>
+            </button>
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[var(--bg-subtle)] text-[var(--text-muted)] border-b border-[var(--border-hairline)]">
+                <tr>
+                  <th className="px-4 py-2.5">Merchant Studio</th>
+                  <th className="px-4 py-2.5">Meta WABA Cloud API</th>
+                  <th className="px-4 py-2.5">Secondary / Failover Provider</th>
+                  <th className="px-4 py-2.5">Auto-Failover</th>
+                  <th className="px-4 py-2.5">Effective Dispatch Route</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+                {merchants.map((merchant) => {
+                  const fallbackSecondary: SecondaryWhatsappProviderId =
+                    cfg.activeProvider === 'waba_official' ? 'fonnte' : cfg.activeProvider;
+                  const rule: MerchantWhatsappOverride = cfg.merchantOverrides?.[merchant.id] || {
+                    metaWabaEnabled: cfg.activeProvider === 'waba_official',
+                    secondaryProvider: fallbackSecondary,
+                    autoFailover: true,
+                  };
+                  const updateMerchantRule = (patch: Partial<MerchantWhatsappOverride>) => {
+                    setCfg((prev) => ({
+                      ...prev,
+                      merchantOverrides: {
+                        ...(prev.merchantOverrides || {}),
+                        [merchant.id]: { ...rule, ...patch },
+                      },
+                    }));
+                  };
+                  const secondaryLabelMap: Record<SecondaryWhatsappProviderId, string> = {
+                    fonnte: 'Fonnte Cloud',
+                    wablas: 'Wablas Gateway',
+                    starsender: 'Starsender',
+                    baileys_selfhost: 'Baileys Self-Host',
+                    zapo_selfhost: 'Zapo Self-Host',
+                  };
+
+                  return (
+                    <tr key={merchant.id} className="hover:bg-[var(--bg-subtle)]/50">
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-[var(--text-primary)]">{merchant.studioName}</div>
+                        <div className="text-[11px] text-[var(--text-muted)]">{merchant.city}</div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={rule.metaWabaEnabled}
+                          onClick={() =>
+                            updateMerchantRule({ metaWabaEnabled: !rule.metaWabaEnabled })
+                          }
+                          className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                            rule.metaWabaEnabled
+                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block w-2 h-2 rounded-full ${
+                              rule.metaWabaEnabled ? 'bg-emerald-500' : 'bg-neutral-400'
+                            }`}
+                          />
+                          <span>{rule.metaWabaEnabled ? 'WABA Enabled' : 'WABA Disabled'}</span>
+                        </button>
+                      </td>
+                      <td className="px-4 py-3">
+                        <select
+                          value={rule.secondaryProvider}
+                          onChange={(e) =>
+                            updateMerchantRule({
+                              secondaryProvider: e.target.value as SecondaryWhatsappProviderId,
+                            })
+                          }
+                          className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono-tabular"
+                        >
+                          <option value="fonnte">Fonnte Cloud</option>
+                          <option value="wablas">Wablas Gateway</option>
+                          <option value="starsender">Starsender</option>
+                          <option value="baileys_selfhost">Baileys Self-Host (VPS)</option>
+                          <option value="zapo_selfhost">Zapo Self-Host (VPS)</option>
+                        </select>
+                      </td>
+                      <td className="px-4 py-3">
+                        <label className="inline-flex items-center gap-2 cursor-pointer whitespace-nowrap">
+                          <input
+                            type="checkbox"
+                            disabled={!rule.metaWabaEnabled}
+                            checked={rule.autoFailover}
+                            onChange={(e) =>
+                              updateMerchantRule({ autoFailover: e.target.checked })
+                            }
+                          />
+                          <span className={!rule.metaWabaEnabled ? 'opacity-50' : ''}>
+                            Fallback on error
+                          </span>
+                        </label>
+                      </td>
+                      <td className="px-4 py-3 font-mono-tabular text-[11px] text-[var(--text-primary)]">
+                        {rule.metaWabaEnabled
+                          ? rule.autoFailover
+                            ? `Meta WABA -> ${secondaryLabelMap[rule.secondaryProvider]}`
+                            : 'Meta WABA Only'
+                          : `${secondaryLabelMap[rule.secondaryProvider]} Only`}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* VPS / Pterodactyl Deployment Kit Exporter */}
       <div className="border-t border-[var(--border-hairline)] pt-5 space-y-3">

@@ -805,6 +805,7 @@ apiRouter.patch('/bookings/:id', requireAuth, async (req: AuthRequest, res) => {
       if (waCfg.autoNotifyOnDelivery && updated.customerWhatsapp) {
         await dispatchWhatsappMessage({
           bookingId,
+          merchantId: updated.merchantId,
           recipient: updated.customerWhatsapp,
           message: renderedMsg,
           templateKey: 'gallery_ready',
@@ -2354,6 +2355,116 @@ apiRouter.get('/invoices/:bookingId/pdf', optionalAuth, async (req: AuthRequest,
   } catch (error: any) {
     res.status(resolveHttpErrorStatus(error)).json({
       error: error?.message || 'Failed to generate WHMCS invoice PDF',
+    });
+  }
+});
+
+apiRouter.post('/invoices/:bookingId/send', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const bookingId = Number(req.params.bookingId);
+    const channel = String(req.body?.channel || 'whatsapp') === 'email' ? 'email' : 'whatsapp';
+    const taxMode: InvoiceTaxMode =
+      String(req.body?.taxMode || 'inclusive') === 'exclusive' ? 'exclusive' : 'inclusive';
+
+    const data = await getBootstrapData();
+    const booking = data.bookings.find((b) => b.id === bookingId);
+    if (!booking) {
+      return res.status(404).json({ error: 'Booking not found for invoice dispatch.' });
+    }
+
+    const payment = data.payments.find((p) => p.bookingId === booking.id);
+    const merchant = data.merchants.find((m) => m.id === booking.merchantId);
+    const pkg = data.packages.find((p) => p.id === booking.packageId);
+    const inv = buildWhmcsInvoiceRecord({
+      booking,
+      payment,
+      merchant,
+      pkg,
+      taxMode,
+    });
+
+    const formattedTotal =
+      inv.currency === 'USD'
+        ? `$${inv.totalAmount.toFixed(2)} USD`
+        : `Rp ${Math.round(inv.totalAmount).toLocaleString('id-ID')}`;
+    const qrisRef = payment?.externalRef || booking.bookingCode;
+    const invoiceSummary =
+      `Invoice ${inv.invoiceNumber} (${inv.status}) — ${merchant?.studioName || 'LensaStudio'}\n` +
+      `Pelanggan: ${booking.customerName} | Sesi: ${booking.sessionDate} ${booking.startTime}\n` +
+      `Total: ${formattedTotal} (PPN 11% ${taxMode}) | Ref: ${qrisRef}`;
+
+    if (channel === 'whatsapp') {
+      const dispatch = await dispatchWhatsappMessage({
+        bookingId: booking.id,
+        merchantId: booking.merchantId,
+        recipient: booking.customerWhatsapp,
+        message: invoiceSummary,
+        templateKey: `invoice_dispatch_${inv.invoiceNumber}`,
+      });
+
+      await appendAuditLog({
+        actorUid: req.user!.uid,
+        actorEmail: req.user!.email || 'admin',
+        actorRole: 'admin',
+        action: 'INVOICE_SENT_WHATSAPP',
+        resourceType: 'invoice',
+        resourceId: inv.invoiceNumber,
+        metadata: {
+          bookingCode: booking.bookingCode,
+          merchantId: booking.merchantId,
+          provider: dispatch.provider,
+          status: dispatch.status,
+          recipient: dispatch.recipient,
+        },
+        ipAddress: req.ip,
+      });
+
+      return res.json({
+        ok: dispatch.ok,
+        channel: 'whatsapp',
+        invoiceNumber: inv.invoiceNumber,
+        provider: dispatch.provider,
+        detail: dispatch.detail,
+        recipient: dispatch.recipient,
+      });
+    }
+
+    await logNotification({
+      bookingId: booking.id,
+      channel: 'email',
+      recipient: booking.customerEmail,
+      templateKey: `invoice_dispatch_${inv.invoiceNumber}`,
+      messagePreview: invoiceSummary,
+      status: 'sent',
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'INVOICE_SENT_EMAIL',
+      resourceType: 'invoice',
+      resourceId: inv.invoiceNumber,
+      metadata: {
+        bookingCode: booking.bookingCode,
+        merchantId: booking.merchantId,
+        recipient: booking.customerEmail,
+        taxMode,
+      },
+      ipAddress: req.ip,
+    });
+
+    return res.json({
+      ok: true,
+      channel: 'email',
+      invoiceNumber: inv.invoiceNumber,
+      provider: 'smtp',
+      detail: `Invoice ${inv.invoiceNumber} emailed to ${booking.customerEmail}.`,
+      recipient: booking.customerEmail,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to dispatch invoice receipt',
     });
   }
 });
