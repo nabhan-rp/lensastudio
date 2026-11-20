@@ -155,6 +155,8 @@ function loadFallbackStore(allowSeed = true): FallbackStore {
             raw.platformSettings?.kycConfigJson || INITIAL_SEED.platformSettings.kycConfigJson,
           blogConfigJson:
             raw.platformSettings?.blogConfigJson || INITIAL_SEED.platformSettings.blogConfigJson,
+          paymentConfigJson:
+            raw.platformSettings?.paymentConfigJson || INITIAL_SEED.platformSettings.paymentConfigJson,
         },
         auditLogs: raw.auditLogs ?? (allowSeed ? structuredClone(INITIAL_SEED.auditLogs) : []),
         tenantDomains:
@@ -317,6 +319,7 @@ async function ensurePgSeeded(allowSeed: boolean) {
       dbEndpointsJson: INITIAL_SEED.platformSettings.dbEndpointsJson,
       kycConfigJson: INITIAL_SEED.platformSettings.kycConfigJson,
       blogConfigJson: INITIAL_SEED.platformSettings.blogConfigJson,
+      paymentConfigJson: INITIAL_SEED.platformSettings.paymentConfigJson,
       updatedBy: 'seed',
     });
   }
@@ -640,6 +643,8 @@ export async function getBootstrapData(options?: {
             dbEndpointsJson: rawSettings.dbEndpointsJson,
             kycConfigJson: rawSettings.kycConfigJson || INITIAL_SEED.platformSettings.kycConfigJson,
             blogConfigJson: rawSettings.blogConfigJson || INITIAL_SEED.platformSettings.blogConfigJson,
+            paymentConfigJson:
+              rawSettings.paymentConfigJson || INITIAL_SEED.platformSettings.paymentConfigJson,
             updatedBy: rawSettings.updatedBy,
           }
         : INITIAL_SEED.platformSettings;
@@ -999,9 +1004,170 @@ export async function createBookingWithPayment(input: {
   );
 }
 
-export async function confirmPaymentAndNotify(paymentId: number, externalRef?: string) {
+export async function getPlatformSettingsRecord() {
   return withPgOrFallback(
     async () => {
+      const rows = await db.select().from(platformSettings).limit(1);
+      const raw = rows[0];
+      if (!raw) return INITIAL_SEED.platformSettings;
+      const { updatedAt: _u, ...rest } = raw;
+      return {
+        ...INITIAL_SEED.platformSettings,
+        ...rest,
+        kycConfigJson: rest.kycConfigJson || INITIAL_SEED.platformSettings.kycConfigJson,
+        blogConfigJson: rest.blogConfigJson || INITIAL_SEED.platformSettings.blogConfigJson,
+        paymentConfigJson:
+          rest.paymentConfigJson || INITIAL_SEED.platformSettings.paymentConfigJson,
+      };
+    },
+    (store) => store.platformSettings,
+    { allowUnlockedProductionReadFallback: true }
+  );
+}
+
+export async function getPaymentAndBookingById(paymentId: number) {
+  return withPgOrFallback(
+    async () => {
+      const [payment] = await db.select().from(payments).where(eq(payments.id, paymentId)).limit(1);
+      if (!payment) return null;
+      const [booking] = await db
+        .select()
+        .from(bookings)
+        .where(eq(bookings.id, payment.bookingId))
+        .limit(1);
+      return {
+        payment: {
+          ...payment,
+          paidAt: toIsoNullable(payment.paidAt) ?? '',
+          createdAt: toIso(payment.createdAt),
+        },
+        booking: booking ? (({ createdAt: _c, ...rest }) => rest)(booking) : undefined,
+      };
+    },
+    (store) => {
+      const payment = store.payments.find((p) => p.id === paymentId);
+      if (!payment) return null;
+      const booking = store.bookings.find((b) => b.id === payment.bookingId);
+      return { payment: { ...payment, createdAt: payment.paidAt || new Date().toISOString() }, booking };
+    },
+    { allowUnlockedProductionReadFallback: true }
+  );
+}
+
+export async function findPaymentByOrderOrRef(identifier: string) {
+  const clean = identifier.trim();
+  if (!clean) return null;
+  return withPgOrFallback(
+    async () => {
+      const allPayments = await db.select().from(payments).orderBy(desc(payments.createdAt));
+      const allBookings = await db.select().from(bookings).orderBy(desc(bookings.createdAt));
+      const matchingBooking = allBookings.find((b) => b.bookingCode === clean);
+      const payment =
+        allPayments.find(
+          (p) =>
+            p.externalRef === clean ||
+            String(p.id) === clean ||
+            (matchingBooking ? p.bookingId === matchingBooking.id : false)
+        ) || null;
+      if (!payment) return null;
+      const booking = allBookings.find((b) => b.id === payment.bookingId);
+      return {
+        payment: {
+          ...payment,
+          paidAt: toIsoNullable(payment.paidAt) ?? '',
+          createdAt: toIso(payment.createdAt),
+        },
+        booking: booking ? (({ createdAt: _c, ...rest }) => rest)(booking) : undefined,
+      };
+    },
+    (store) => {
+      const matchingBooking = store.bookings.find((b) => b.bookingCode === clean);
+      const payment =
+        store.payments.find(
+          (p) =>
+            p.externalRef === clean ||
+            String(p.id) === clean ||
+            (matchingBooking ? p.bookingId === matchingBooking.id : false)
+        ) || null;
+      if (!payment) return null;
+      const booking = store.bookings.find((b) => b.id === payment.bookingId);
+      return { payment: { ...payment, createdAt: '' }, booking };
+    },
+    { allowUnlockedProductionReadFallback: true }
+  );
+}
+
+export async function listPendingQrisPayments() {
+  return withPgOrFallback(
+    async () => {
+      const pendingRows = await db
+        .select()
+        .from(payments)
+        .where(eq(payments.status, 'pending'))
+        .orderBy(desc(payments.createdAt));
+      const allBookings = await db.select().from(bookings);
+      return pendingRows.map((p) => ({
+        payment: {
+          ...p,
+          paidAt: toIsoNullable(p.paidAt) ?? '',
+          createdAt: toIso(p.createdAt),
+        },
+        booking: allBookings.find((b) => b.id === p.bookingId)
+          ? (({ createdAt: _c, ...rest }) => rest)(allBookings.find((b) => b.id === p.bookingId)!)
+          : undefined,
+      }));
+    },
+    (store) =>
+      store.payments
+        .filter((p) => p.status === 'pending')
+        .map((p) => ({
+          payment: { ...p, createdAt: '' },
+          booking: store.bookings.find((b) => b.id === p.bookingId),
+        })),
+    { allowUnlockedProductionReadFallback: true }
+  );
+}
+
+export async function confirmPaymentAndNotify(
+  paymentId: number,
+  externalRef?: string,
+  options?: { skipDefaultLogs?: boolean }
+) {
+  return withPgOrFallback(
+    async () => {
+      const [existingPayment] = await db
+        .select()
+        .from(payments)
+        .where(eq(payments.id, paymentId))
+        .limit(1);
+      if (!existingPayment) return null;
+
+      if (existingPayment.status === 'paid') {
+        const [existingBooking] = await db
+          .select()
+          .from(bookings)
+          .where(eq(bookings.id, existingPayment.bookingId))
+          .limit(1);
+        return {
+          alreadyPaid: true,
+          payment: {
+            id: existingPayment.id,
+            bookingId: existingPayment.bookingId,
+            merchantId: existingPayment.merchantId,
+            gateway: existingPayment.gateway,
+            amount: existingPayment.amount,
+            currency: existingPayment.currency,
+            qrisPayload: existingPayment.qrisPayload,
+            status: existingPayment.status,
+            externalRef: existingPayment.externalRef,
+            paidAt: toIsoNullable(existingPayment.paidAt) ?? '',
+          },
+          booking: existingBooking
+            ? (({ createdAt: _bc, ...rest }) => rest)(existingBooking)
+            : undefined,
+        };
+      }
+
       const now = new Date();
       const [payment] = await db
         .update(payments)
@@ -1012,26 +1178,18 @@ export async function confirmPaymentAndNotify(paymentId: number, externalRef?: s
 
       const [booking] = await db
         .update(bookings)
-        .set({ status: 'confirmed' })
+        .set({ status: 'paid' })
         .where(eq(bookings.id, payment.bookingId))
         .returning();
 
-      if (booking) {
+      if (booking && !options?.skipDefaultLogs) {
         await db.insert(notificationsLog).values([
-          {
-            bookingId: booking.id,
-            channel: 'whatsapp',
-            recipient: booking.customerWhatsapp || booking.customerEmail,
-            templateKey: `payment_confirmed_${payment.gateway}`,
-            messagePreview: `Pembayaran ${booking.bookingCode} (${payment.gateway.toUpperCase()}) berhasil. Sesi pada ${booking.sessionDate} ${booking.startTime} telah dikonfirmasi.`,
-            status: 'sent',
-          },
           {
             bookingId: booking.id,
             channel: 'email',
             recipient: booking.customerEmail,
             templateKey: 'booking_invoice_receipt',
-            messagePreview: `Invoice & jadwal sesi ${booking.bookingCode} di ${booking.venueName} telah dikirim.`,
+            messagePreview: `Invoice & jadwal sesi ${booking.bookingCode} (${payment.gateway.toUpperCase()}) berstatus PAID di ${booking.venueName}.`,
             status: 'sent',
           },
         ]);
@@ -1052,46 +1210,41 @@ export async function confirmPaymentAndNotify(paymentId: number, externalRef?: s
       const normalizedBooking = booking
         ? (({ createdAt: _bc, ...rest }) => rest)(booking)
         : undefined;
-      return { payment: normalizedPayment, booking: normalizedBooking };
+      return { alreadyPaid: false, payment: normalizedPayment, booking: normalizedBooking };
     },
     (store) => {
       const payment = store.payments.find((p) => p.id === paymentId);
       if (!payment) return null;
+
+      const booking = store.bookings.find((b) => b.id === payment.bookingId);
+      if (payment.status === 'paid') {
+        return { alreadyPaid: true, payment, booking };
+      }
+
       payment.status = 'paid';
       payment.paidAt = new Date().toISOString();
       if (externalRef) payment.externalRef = externalRef;
 
-      const booking = store.bookings.find((b) => b.id === payment.bookingId);
       if (booking) {
-        booking.status = 'confirmed';
-        const nextNotifId = store.notificationsLog.length
-          ? Math.max(...store.notificationsLog.map((n) => n.id)) + 1
-          : 1;
-        store.notificationsLog.unshift(
-          {
+        booking.status = 'paid';
+        if (!options?.skipDefaultLogs) {
+          const nextNotifId = store.notificationsLog.length
+            ? Math.max(...store.notificationsLog.map((n) => n.id)) + 1
+            : 1;
+          store.notificationsLog.unshift({
             id: nextNotifId,
-            bookingId: booking.id,
-            channel: 'whatsapp',
-            recipient: booking.customerWhatsapp || booking.customerEmail,
-            templateKey: `payment_confirmed_${payment.gateway}`,
-            messagePreview: `Pembayaran ${booking.bookingCode} (${payment.gateway.toUpperCase()}) berhasil. Sesi pada ${booking.sessionDate} ${booking.startTime} telah dikonfirmasi.`,
-            status: 'sent',
-            sentAt: new Date().toISOString(),
-          },
-          {
-            id: nextNotifId + 1,
             bookingId: booking.id,
             channel: 'email',
             recipient: booking.customerEmail,
             templateKey: 'booking_invoice_receipt',
-            messagePreview: `Invoice & jadwal sesi ${booking.bookingCode} di ${booking.venueName} telah dikirim.`,
+            messagePreview: `Invoice & jadwal sesi ${booking.bookingCode} (${payment.gateway.toUpperCase()}) berstatus PAID di ${booking.venueName}.`,
             status: 'sent',
             sentAt: new Date().toISOString(),
-          }
-        );
+          });
+        }
       }
       saveFallbackStore(store);
-      return { payment, booking };
+      return { alreadyPaid: false, payment, booking };
     }
   );
 }
@@ -1262,6 +1415,7 @@ export async function updatePlatformSettings(
     dbEndpointsJson: string;
     kycConfigJson: string;
     blogConfigJson: string;
+    paymentConfigJson: string;
     updatedBy: string;
   }>
 ) {

@@ -263,6 +263,29 @@
   ],
   "bookings": [
     {
+      "id": 4,
+      "bookingCode": "LNS-2026-3588",
+      "merchantId": 1,
+      "customerUid": "guest-1795164011233",
+      "customerName": "Smoke Tester",
+      "customerEmail": "smoke@lensastudio.id",
+      "customerWhatsapp": "+6281234567890",
+      "packageId": 1,
+      "sessionDate": "2026-12-28",
+      "startTime": "13:00",
+      "endTime": "16:00",
+      "venueName": "Jakarta Smoke Test Studio",
+      "venueLat": -6.2088,
+      "venueLng": 106.8456,
+      "status": "paid",
+      "totalAmountIdr": 14500000,
+      "totalAmountUsd": 920,
+      "currency": "IDR",
+      "googleCalendarEventId": "",
+      "deliveryDriveUrl": "",
+      "notes": ""
+    },
+    {
       "id": 1,
       "bookingCode": "LNS-2026-1041",
       "merchantId": 1,
@@ -334,6 +357,18 @@
   ],
   "payments": [
     {
+      "id": 4,
+      "bookingId": 4,
+      "merchantId": 1,
+      "gateway": "qris_gopay",
+      "amount": 14500000,
+      "currency": "IDR",
+      "qrisPayload": "00020101021226680015ID.CO.GOPAY.WWW011993600914300300405010215ID10200300405010303UMI51440014ID.CO.QRIS.WWW0215ID10200300405010303UMI5204722153033605408145000005802ID5917ATELIER NUSANTARA6013DENPASAR BALI61051011062170113LNS-2026-3588630416AF",
+      "status": "paid",
+      "externalRef": "GOBIZ-1795164011277",
+      "paidAt": "2026-11-20T08:40:11.278Z"
+    },
+    {
       "id": 1,
       "bookingId": 1,
       "merchantId": 1,
@@ -394,6 +429,26 @@
   ],
   "notificationsLog": [
     {
+      "id": 4,
+      "bookingId": 4,
+      "channel": "email",
+      "recipient": "smoke@lensastudio.id",
+      "templateKey": "booking_paid_receipt",
+      "messagePreview": "Pembayaran QRIS LNS-2026-3588 verified (gobiz_unofficial) — Status booking: PAID.",
+      "status": "sent",
+      "sentAt": "2026-11-20T08:40:11.300Z"
+    },
+    {
+      "id": 3,
+      "bookingId": 4,
+      "channel": "whatsapp",
+      "recipient": "+6281234567890",
+      "templateKey": "fonnte:booking_paid_qris_gopay",
+      "messagePreview": "[FONNTE · UNCONFIGURED] Halo Smoke Tester, pembayaran QRIS LNS-2026-3588 sebesar Rp 14.500.000 telah diterima (PAID). Jadwal sesi: 2026-12-28 13:00 di Jakarta Smoke Test Studio.",
+      "status": "unconfigured",
+      "sentAt": "2026-11-20T08:40:11.299Z"
+    },
+    {
       "id": 1,
       "bookingId": 1,
       "channel": "whatsapp",
@@ -422,14 +477,51 @@
     "activeThemeXml": "<lensastudio-theme name=\"Archival Editorial\" version=\"1.0\">\n  <tokens mode=\"day\">\n    <canvas>#fafaf9</canvas>\n    <surface>#ffffff</surface>\n    <foreground>#111111</foreground>\n    <muted>#57534e</muted>\n    <accent>#b45309</accent>\n    <radius>12px</radius>\n  </tokens>\n  <tokens mode=\"night\">\n    <canvas>#09090b</canvas>\n    <surface>#121215</surface>\n    <foreground>#f4f4f5</foreground>\n    <muted>#a1a1aa</muted>\n    <accent>#eab308</accent>\n    <radius>12px</radius>\n  </tokens>\n</lensastudio-theme>",
     "customCss": "/* Optional Studio CSS Overrides */\n.studio-accent-line { letter-spacing: 0.04em; }",
     "smtpConfigJson": "{\"host\":\"smtp.resend.com\",\"port\":587,\"secure\":false,\"senderName\":\"LensaStudio Notifications\",\"senderEmail\":\"bookings@lensastudio.id\",\"username\":\"resend\",\"configured\":true}",
-    "whatsappConfigJson": "{\"provider\":\"Meta Cloud API / Fonnte Webhook\",\"endpointUrl\":\"https://api.fonnte.com/send\",\"senderNumber\":\"+6281100009999\",\"autoNotifyBooking\":true,\"autoNotifyReminder\":true}",
+    "whatsappConfigJson": "{\"activeProvider\":\"fonnte\",\"senderNumber\":\"+6281100009999\",\"autoNotifyOnPaid\":true,\"autoNotifyOnDelivery\":true,\"webhookSharedSecret\":\"lensa-wa-bridge-secret\",\"messageTemplatePaid\":\"Halo {{customerName}}, pembayaran QRIS {{bookingCode}} sebesar {{amount}} telah diterima (PAID). Jadwal sesi: {{sessionDate}} di {{venueName}}.\",\"messageTemplateReady\":\"Halo {{customerName}}, galeri foto {{bookingCode}} sudah siap di Google Drive & CDN: {{deliveryUrl}}\",\"fonnte\":{\"endpointUrl\":\"https://api.fonnte.com/send\",\"deviceToken\":\"\",\"countryCode\":\"62\"},\"wablas\":{\"endpointUrl\":\"https://pati.wablas.com/api/v2/send-message\",\"apiToken\":\"\",\"secretKey\":\"\"},\"starsender\":{\"endpointUrl\":\"https://api.starsender.online/api/send\",\"apiKey\":\"\",\"deviceId\":\"\"},\"baileys_selfhost\":{\"bridgeBaseUrl\":\"http://localhost:3100\",\"sessionId\":\"lensastudio-main\",\"bridgeSecret\":\"lensa-wa-bridge-secret\",\"vpsHostLabel\":\"Pterodactyl / VPS Node 01\"},\"zapo_selfhost\":{\"bridgeBaseUrl\":\"http://localhost:3101\",\"sessionId\":\"lensastudio-zapo\",\"bridgeSecret\":\"lensa-wa-bridge-secret\",\"vpsHostLabel\":\"Pterodactyl Zapo Worker\"},\"nodeStatus\":{\"provider\":\"baileys_selfhost\",\"state\":\"connected\",\"phoneNumber\":\"6281100009999\",\"lastHeartbeatAt\":\"2026-11-20T08:40:11.304Z\"},\"provider\":\"Meta Cloud API / Fonnte Webhook\",\"endpointUrl\":\"https://api.fonnte.com/send\",\"autoNotifyBooking\":true,\"autoNotifyReminder\":true}",
     "storageConfigJson": "{\"primaryDriver\":\"google_drive\",\"backupDriver\":\"google_drive_backup\",\"cdnBaseUrl\":\"https://cdn.lensastudio.id\",\"cdnProvider\":\"Google Drive CDN + Cloudflare R2\",\"s3Endpoint\":\"https://s3.ap-southeast-1.amazonaws.com\",\"s3Bucket\":\"lensastudio-raw-archive\",\"gcsBucket\":\"gs://lensastudio-backups\",\"azureContainer\":\"lensastudio-media\",\"googleDriveCdn\":{\"enabled\":true,\"folderName\":\"LensaStudio_CDN_Public\",\"folderId\":\"\",\"autoShareEveryone\":true,\"publicDomainPrefix\":\"https://drive.google.com/uc?export=view&id=\",\"lastUploadAt\":\"\"},\"googleDriveBackup\":{\"enabled\":true,\"isPrivateAppDataBackup\":true,\"visibilityMode\":\"private_appdata\",\"openFolderName\":\"LensaStudio_Backups\",\"openFolderId\":\"\",\"includeFullSnapshot\":true,\"appManagedOnly\":true,\"lastBackupAt\":\"\",\"lastBackupFileId\":\"\"}}",
     "dbEndpointsJson": "{\"activeDriver\":\"cloudsql_postgresql\",\"primaryHost\":\"/app/cloudsql/...:asia-southeast1:ai-studio-3b1b862e\",\"readReplicaUrl\":\"\",\"serverlessTarget\":\"vercel_node_edge\",\"vercelCompatible\":true,\"netlifyCompatible\":true,\"cloudflareCompatible\":true,\"awsLambdaCompatible\":true}",
     "kycConfigJson": "{\"defaultProvider\":\"verihubs\",\"requireMerchantKyc\":true,\"tenantOverrides\":{\"2\":\"sumsub\",\"3\":\"vida\"},\"webhookBasePath\":\"/api/webhooks/kyc\"}",
     "blogConfigJson": "{\"defaultCommentPolicy\":\"instant_publish\",\"tenantOverrides\":{\"2\":\"approval_required\"},\"allowGuestRead\":true}",
-    "updatedBy": "system"
+    "paymentConfigJson": "{\"activeProvider\":\"midtrans\",\"autoPollEnabled\":true,\"pollIntervalSeconds\":5,\"pollWindowMinutes\":30,\"midtrans\":{\"isSandbox\":true,\"merchantId\":\"G812345678\",\"clientKey\":\"\",\"serverKey\":\"\"},\"xendit\":{\"isSandbox\":true,\"secretKey\":\"\",\"webhookCallbackToken\":\"\"},\"gobiz\":{\"apiBaseUrl\":\"https://api.gobiz.co.id/journals/search\",\"merchantId\":\"\",\"outletId\":\"\",\"bearerToken\":\"\",\"sessionCookie\":\"\",\"useUniqueAmountCode\":true,\"webhookSecret\":\"lensa-gobiz-secret\"}}",
+    "updatedBy": "webhook:baileys_selfhost"
   },
   "auditLogs": [
+    {
+      "id": 5,
+      "actorUid": "whatsapp-bridge",
+      "actorEmail": "baileys_selfhost@bridge.lensastudio.id",
+      "actorRole": "system",
+      "action": "WHATSAPP_BRIDGE_HEARTBEAT",
+      "resourceType": "whatsapp_gateway",
+      "resourceId": "baileys_selfhost",
+      "metadataJson": "{\"event\":\"session_connected\",\"state\":\"connected\",\"phoneNumber\":\"6281100009999\"}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-20T08:40:11.305Z"
+    },
+    {
+      "id": 4,
+      "actorUid": "webhook:gobiz_unofficial",
+      "actorEmail": "smoke@lensastudio.id",
+      "actorRole": "system",
+      "action": "PAYMENT_VERIFIED_PAID",
+      "resourceType": "booking",
+      "resourceId": "LNS-2026-3588",
+      "metadataJson": "{\"paymentId\":4,\"provider\":\"gobiz_unofficial\",\"source\":\"webhook\",\"providerStatusRaw\":\"settlement\",\"externalRef\":\"GOBIZ-1795164011277\"}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-20T08:40:11.301Z"
+    },
+    {
+      "id": 3,
+      "actorUid": "guest",
+      "actorEmail": "smoke@lensastudio.id",
+      "actorRole": "customer",
+      "action": "BOOKING_CREATED",
+      "resourceType": "booking",
+      "resourceId": "LNS-2026-3588",
+      "metadataJson": "{\"gateway\":\"qris_gopay\",\"merchantId\":1}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-20T08:40:11.269Z"
+    },
     {
       "id": 1,
       "actorUid": "system",

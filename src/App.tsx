@@ -92,6 +92,18 @@ export default function App() {
   }, [fetchBootstrap]);
 
   React.useEffect(() => {
+    const es = new EventSource('/api/events/payments');
+    const handleSettled = () => {
+      fetchBootstrap();
+    };
+    es.addEventListener('payment:settled', handleSettled);
+    return () => {
+      es.removeEventListener('payment:settled', handleSettled);
+      es.close();
+    };
+  }, [fetchBootstrap]);
+
+  React.useEffect(() => {
     applyThemeToDocument({ themeMode, themeXml, customCss });
   }, [themeMode, themeXml, customCss]);
 

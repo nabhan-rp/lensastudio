@@ -169,6 +169,7 @@ export const platformSettings = pgTable('platform_settings', {
   dbEndpointsJson: text('db_endpoints_json').notNull().default('{}'),
   kycConfigJson: text('kyc_config_json').notNull().default('{}'),
   blogConfigJson: text('blog_config_json').notNull().default('{}'),
+  paymentConfigJson: text('payment_config_json').notNull().default('{}'),
   updatedBy: text('updated_by').notNull().default('system'),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });

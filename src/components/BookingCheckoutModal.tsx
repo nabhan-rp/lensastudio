@@ -97,6 +97,8 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
   } | null>(null);
   const [settled, setSettled] = React.useState(false);
   const [confirmingPay, setConfirmingPay] = React.useState(false);
+  const [pollingStatusMsg, setPollingStatusMsg] = React.useState('');
+  const [sseConnected, setSseConnected] = React.useState(false);
   const [calendarConfirmOpen, setCalendarConfirmOpen] = React.useState(false);
   const [calendarSyncedLink, setCalendarSyncedLink] = React.useState('');
 
@@ -123,10 +125,47 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
   React.useEffect(() => {
     if (!createdOrder) return;
     const latest = bookings.find((b) => b.id === createdOrder.booking.id);
-    if (latest && (latest.status === 'confirmed' || latest.status === 'completed')) {
+    if (
+      latest &&
+      (latest.status === 'paid' || latest.status === 'confirmed' || latest.status === 'completed')
+    ) {
       setSettled(true);
     }
   }, [bookings, createdOrder]);
+
+  // Real-time SSE listener for automatic QRIS settlement
+  React.useEffect(() => {
+    if (!isOpen || !createdOrder || settled) return;
+    const paymentId = createdOrder.payment.id;
+    const es = new EventSource(`/api/payments/${paymentId}/events`);
+    setSseConnected(true);
+
+    const handleSettledEvent = (evt: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(evt.data);
+        if (parsed?.payment?.status === 'paid' || parsed?.booking?.status === 'paid') {
+          setSettled(true);
+          setPollingStatusMsg(
+            `Verified via ${parsed.provider || 'gateway'} (${parsed.source || 'realtime'})`
+          );
+          onRefreshData().catch(() => {});
+        }
+      } catch {
+        // Ignore parse error
+      }
+    };
+
+    es.addEventListener('payment:settled', handleSettledEvent as EventListener);
+    es.addEventListener('payment:status', handleSettledEvent as EventListener);
+    es.onerror = () => {
+      setSseConnected(false);
+    };
+
+    return () => {
+      es.close();
+      setSseConnected(false);
+    };
+  }, [isOpen, createdOrder, settled, onRefreshData]);
 
   if (!isOpen) return null;
 
@@ -270,9 +309,32 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
     }
   };
 
+  const handlePollProviderStatus = async () => {
+    if (!createdOrder) return;
+    setConfirmingPay(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(`/api/payments/${createdOrder.payment.id}/poll`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Provider status check failed');
+      setPollingStatusMsg(data.message || data.providerStatusRaw || 'Checked provider');
+      if (data.settled) {
+        setSettled(true);
+      }
+      await onRefreshData();
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Could not query provider API');
+    } finally {
+      setConfirmingPay(false);
+    }
+  };
+
   const resetAndClose = () => {
     setCreatedOrder(null);
     setSettled(false);
+    setPollingStatusMsg('');
     setCalendarSyncedLink('');
     setErrorMsg('');
     onClose();
@@ -716,19 +778,29 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
               </div>
             ) : (
               <div className="space-y-3">
-                {!allowSimulation && (
-                  <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 text-xs text-[var(--text-muted)]">
+                <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 text-xs text-[var(--text-muted)] space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-mono-tabular font-semibold text-[var(--text-primary)] uppercase">
-                      {environmentPolicy?.mode} · {environmentPolicy?.paymentGatewayMode} gateway
+                      {sseConnected ? 'SSE Live Stream Active' : 'Connecting Stream'} ·{' '}
+                      {environmentPolicy?.mode || 'demo'}
                     </span>
-                    <span className="mx-1.5">—</span>
-                    {language === 'id'
-                      ? 'Simulasi bayar 1-klik dinonaktifkan. Sistem menunggu settlement webhook resmi dari gateway.'
-                      : 'One-click payment simulation is disabled in this environment. Waiting for verified gateway webhook settlement.'}
+                    <span className="font-mono-tabular text-[11px]">
+                      {pollingStatusMsg ||
+                        (language === 'id'
+                          ? 'Polling status QRIS otomatis aktif'
+                          : 'Auto-polling payment provider status')}
+                    </span>
                   </div>
-                )}
+                  {!allowSimulation && (
+                    <p>
+                      {language === 'id'
+                        ? 'Simulasi bayar 1-klik dinonaktifkan. Sistem menunggu settlement webhook resmi dari gateway.'
+                        : 'One-click payment simulation is disabled in this environment. Waiting for verified gateway webhook settlement.'}
+                    </p>
+                  )}
+                </div>
 
-                <div className="flex items-center justify-end gap-3">
+                <div className="flex flex-wrap items-center justify-end gap-2.5">
                   <button
                     type="button"
                     onClick={resetAndClose}
@@ -736,7 +808,18 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
                   >
                     {language === 'id' ? 'Bayar Nanti' : 'Pay Later'}
                   </button>
-                  {allowSimulation ? (
+                  <button
+                    type="button"
+                    onClick={handlePollProviderStatus}
+                    disabled={confirmingPay}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${confirmingPay ? 'animate-spin' : ''}`} />
+                    <span>
+                      {language === 'id' ? 'Cek Status API Provider' : 'Poll Provider Status'}
+                    </span>
+                  </button>
+                  {allowSimulation && (
                     <button
                       type="button"
                       onClick={handleConfirmPayment}
@@ -744,26 +827,6 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
                       className="px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer"
                     >
                       {confirmingPay ? 'Verifying...' : t.confirmPayment}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        setConfirmingPay(true);
-                        await onRefreshData();
-                        setConfirmingPay(false);
-                      }}
-                      disabled={confirmingPay}
-                      className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${confirmingPay ? 'animate-spin' : ''}`} />
-                      <span>
-                        {confirmingPay
-                          ? 'Checking...'
-                          : language === 'id'
-                            ? 'Cek Status Pembayaran'
-                            : 'Check Payment Status'}
-                      </span>
                     </button>
                   )}
                 </div>

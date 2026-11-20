@@ -112,7 +112,7 @@ export interface Booking {
   venueName: string;
   venueLat: number;
   venueLng: number;
-  status: 'pending_payment' | 'confirmed' | 'in_progress' | 'completed' | 'cancelled';
+  status: 'pending_payment' | 'paid' | 'confirmed' | 'in_progress' | 'completed' | 'cancelled';
   totalAmountIdr: number;
   totalAmountUsd: number;
   currency: AppCurrency;
@@ -132,6 +132,99 @@ export interface Payment {
   status: 'pending' | 'paid' | 'expired' | 'refunded';
   externalRef: string;
   paidAt?: string | null;
+}
+
+export type QrisProviderId = 'midtrans' | 'xendit' | 'gobiz_unofficial' | 'sandbox';
+
+export interface QrisPaymentVerificationConfig {
+  activeProvider: QrisProviderId;
+  autoPollEnabled: boolean;
+  pollIntervalSeconds: number;
+  pollWindowMinutes: number;
+  midtrans: {
+    isSandbox: boolean;
+    merchantId: string;
+    clientKey: string;
+    serverKey: string;
+  };
+  xendit: {
+    isSandbox: boolean;
+    secretKey: string;
+    webhookCallbackToken: string;
+  };
+  gobiz: {
+    apiBaseUrl: string;
+    merchantId: string;
+    outletId: string;
+    bearerToken: string;
+    sessionCookie: string;
+    useUniqueAmountCode: boolean;
+    webhookSecret: string;
+  };
+}
+
+export interface PaymentVerificationLog {
+  id: string;
+  paymentId: number | null;
+  bookingCode: string;
+  provider: string;
+  source: 'webhook' | 'poller' | 'manual_probe';
+  status: 'settled' | 'pending' | 'ignored' | 'error';
+  providerStatusRaw: string;
+  message: string;
+  createdAt: string;
+}
+
+export type WhatsappProviderId =
+  | 'fonnte'
+  | 'wablas'
+  | 'starsender'
+  | 'baileys_selfhost'
+  | 'zapo_selfhost';
+
+export interface WhatsappGatewayConfig {
+  activeProvider: WhatsappProviderId;
+  senderNumber: string;
+  autoNotifyOnPaid: boolean;
+  autoNotifyOnDelivery: boolean;
+  webhookSharedSecret: string;
+  messageTemplatePaid: string;
+  messageTemplateReady: string;
+  fonnte: {
+    endpointUrl: string;
+    deviceToken: string;
+    countryCode: string;
+  };
+  wablas: {
+    endpointUrl: string;
+    apiToken: string;
+    secretKey: string;
+  };
+  starsender: {
+    endpointUrl: string;
+    apiKey: string;
+    deviceId: string;
+  };
+  baileys_selfhost: {
+    bridgeBaseUrl: string;
+    sessionId: string;
+    bridgeSecret: string;
+    vpsHostLabel: string;
+  };
+  zapo_selfhost: {
+    bridgeBaseUrl: string;
+    sessionId: string;
+    bridgeSecret: string;
+    vpsHostLabel: string;
+  };
+  nodeStatus?: {
+    provider: WhatsappProviderId;
+    state: 'connected' | 'qr_ready' | 'disconnected' | 'unknown';
+    phoneNumber?: string;
+    lastHeartbeatAt?: string;
+    lastQrText?: string;
+    lastError?: string;
+  };
 }
 
 export interface Review {
@@ -169,6 +262,7 @@ export interface PlatformSettings {
   dbEndpointsJson: string;
   kycConfigJson?: string;
   blogConfigJson?: string;
+  paymentConfigJson?: string;
   updatedBy: string;
 }
 

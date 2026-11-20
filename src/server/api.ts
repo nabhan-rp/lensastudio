@@ -15,12 +15,16 @@ import {
   createTenantDomain,
   deleteBlogComment,
   deleteTenantDomain,
+  findPaymentByOrderOrRef,
   getActiveEnvironmentPolicy,
   getBlogPostById,
   getBootstrapData,
+  getPaymentAndBookingById,
+  getPlatformSettingsRecord,
   getTenantDomainById,
   getUserByUid,
   listKycSubmissions,
+  listPendingQrisPayments,
   listTenantDomains,
   listUsers,
   logNotification,
@@ -37,6 +41,22 @@ import {
   updateUserTwoFactor,
   upsertUserSession,
 } from '../db/repository.ts';
+import {
+  attachGlobalPaymentsSseStream,
+  attachPaymentSseStream,
+  getQrisConfig,
+  listPaymentVerificationLogs,
+  pollPaymentStatusFromProvider,
+  settlePaymentAndBroadcast,
+  verifyMidtransSignature,
+} from './qris-verifier.ts';
+import {
+  buildWhatsappBridgeArtifacts,
+  dispatchWhatsappMessage,
+  parseWhatsappGatewayConfig,
+  probeWhatsappGatewayNode,
+  renderWhatsappTemplate,
+} from './whatsapp-gateway.ts';
 import {
   VALID_ENV_MODES,
   getBootAppEnv,
@@ -475,6 +495,58 @@ apiRouter.post('/bookings', optionalAuth, async (req: AuthRequest, res) => {
   }
 });
 
+apiRouter.get('/events/payments', (_req, res) => {
+  attachGlobalPaymentsSseStream(res);
+});
+
+apiRouter.get('/payments/:id/events', async (req, res) => {
+  try {
+    const paymentId = Number(req.params.id);
+    const record = await getPaymentAndBookingById(paymentId);
+    if (!record) return res.status(404).json({ error: 'Payment not found' });
+    attachPaymentSseStream(paymentId, res, {
+      payment: record.payment,
+      booking: record.booking,
+      ts: new Date().toISOString(),
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to open payment stream' });
+  }
+});
+
+apiRouter.get('/payments/verification-logs', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const pending = await listPendingQrisPayments();
+    const config = await getQrisConfig();
+    res.json({
+      activeProvider: config.activeProvider,
+      autoPollEnabled: config.autoPollEnabled,
+      pollIntervalSeconds: config.pollIntervalSeconds,
+      pendingCount: pending.length,
+      pendingPayments: pending.slice(0, 20),
+      logs: listPaymentVerificationLogs(),
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to inspect QRIS verification logs',
+    });
+  }
+});
+
+apiRouter.post('/payments/:id/poll', optionalAuth, async (req, res) => {
+  try {
+    const paymentId = Number(req.params.id);
+    if (!paymentId) return res.status(400).json({ error: 'Valid paymentId required' });
+    const result = await pollPaymentStatusFromProvider(paymentId, 'manual_probe');
+    res.json(result);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to poll provider payment status',
+    });
+  }
+});
+
 apiRouter.post('/payments/:id/confirm', optionalAuth, async (req: AuthRequest, res) => {
   try {
     const policy = await getActiveEnvironmentPolicy();
@@ -485,19 +557,14 @@ apiRouter.post('/payments/:id/confirm', optionalAuth, async (req: AuthRequest, r
     }
 
     const paymentId = Number(req.params.id);
-    const result = await confirmPaymentAndNotify(paymentId, req.body?.externalRef);
-    if (!result) return res.status(404).json({ error: 'Payment not found' });
-
-    await appendAuditLog({
-      actorUid: req.user?.uid || 'payment-webhook',
-      actorEmail: result.booking?.customerEmail || 'gateway@lensastudio.id',
-      actorRole: 'customer',
-      action: 'PAYMENT_CONFIRMED',
-      resourceType: 'payment',
-      resourceId: String(paymentId),
-      metadata: { gateway: result.payment.gateway, amount: result.payment.amount },
-      ipAddress: req.ip,
+    const result = await settlePaymentAndBroadcast({
+      paymentId,
+      externalRef: req.body?.externalRef,
+      provider: 'sandbox',
+      source: 'manual_probe',
+      providerStatusRaw: 'SANDBOX_CONFIRMED',
     });
+    if (!result) return res.status(404).json({ error: 'Payment not found' });
 
     res.json(result);
   } catch (error: any) {
@@ -507,6 +574,7 @@ apiRouter.post('/payments/:id/confirm', optionalAuth, async (req: AuthRequest, r
   }
 });
 
+// Generic QRIS GoPay Webhook
 apiRouter.post('/webhooks/qris-gopay', async (req, res) => {
   try {
     const configuredSecret = process.env.PAYMENT_WEBHOOK_SECRET;
@@ -517,15 +585,184 @@ apiRouter.post('/webhooks/qris-gopay', async (req, res) => {
       }
     }
 
-    const paymentId = Number(req.body?.paymentId);
+    let paymentId = Number(req.body?.paymentId || 0);
+    if (!paymentId && (req.body?.order_id || req.body?.bookingCode)) {
+      const found = await findPaymentByOrderOrRef(
+        String(req.body.order_id || req.body.bookingCode)
+      );
+      if (found) paymentId = found.payment.id;
+    }
     const externalRef = String(req.body?.transaction_id || `QRIS-WH-${Date.now()}`);
-    if (!paymentId) return res.status(400).json({ error: 'paymentId required' });
-    const result = await confirmPaymentAndNotify(paymentId, externalRef);
+    if (!paymentId) return res.status(400).json({ error: 'paymentId or order_id required' });
+    const result = await settlePaymentAndBroadcast({
+      paymentId,
+      externalRef,
+      provider: String(req.body?.provider || 'qris_gopay'),
+      source: 'webhook',
+      providerStatusRaw: String(req.body?.transaction_status || 'settlement'),
+    });
     if (!result) return res.status(404).json({ error: 'Payment not found' });
     res.json({ received: true, ...result });
   } catch (error: any) {
     res.status(resolveHttpErrorStatus(error)).json({
       error: error.message || 'Webhook error',
+    });
+  }
+});
+
+// Midtrans Core API Webhook Listener (SHA-512 Signature + Active Status Verification)
+apiRouter.post('/webhooks/midtrans', async (req, res) => {
+  try {
+    const cfg = await getQrisConfig();
+    const body = req.body || {};
+    const orderId = String(body.order_id || body.bookingCode || '');
+    const statusCode = String(body.status_code || '200');
+    const grossAmount = String(body.gross_amount || '');
+    const signatureKey = String(body.signature_key || '');
+    const txStatus = String(body.transaction_status || '').toLowerCase();
+    const fraudStatus = String(body.fraud_status || 'accept').toLowerCase();
+
+    if (!orderId) {
+      return res.status(400).json({ error: 'order_id required in Midtrans webhook payload' });
+    }
+
+    const serverKey = cfg.midtrans.serverKey.trim() || process.env.MIDTRANS_SERVER_KEY || '';
+    const testSecret = String(req.headers['x-webhook-secret'] || '');
+    if (serverKey) {
+      const validSig = verifyMidtransSignature(
+        { orderId, statusCode, grossAmount, signatureKey },
+        serverKey
+      );
+      const validTestFallback =
+        Boolean(process.env.PAYMENT_WEBHOOK_SECRET) && testSecret === process.env.PAYMENT_WEBHOOK_SECRET;
+      if (!validSig && !validTestFallback) {
+        return res.status(401).json({ error: 'Invalid Midtrans SHA-512 signature_key' });
+      }
+    }
+
+    const found = await findPaymentByOrderOrRef(orderId);
+    if (!found) {
+      return res.status(404).json({ error: `Payment not found for order_id ${orderId}` });
+    }
+
+    const isSettled =
+      txStatus === 'settlement' || (txStatus === 'capture' && fraudStatus !== 'deny');
+
+    if (isSettled) {
+      const settled = await settlePaymentAndBroadcast({
+        paymentId: found.payment.id,
+        externalRef: String(body.transaction_id || orderId),
+        provider: 'midtrans',
+        source: 'webhook',
+        providerStatusRaw: txStatus,
+      });
+      return res.status(200).json({ received: true, settled: true, ...settled });
+    }
+
+    // Active confirmation fallback against Midtrans Status API
+    const probed = await pollPaymentStatusFromProvider(found.payment.id, 'webhook' as any);
+    return res.status(200).json({ received: true, ...probed });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Midtrans webhook error',
+    });
+  }
+});
+
+// Xendit QRIS v2 Webhook Callback Listener (x-callback-token)
+apiRouter.post('/webhooks/xendit', async (req, res) => {
+  try {
+    const cfg = await getQrisConfig();
+    const configuredToken =
+      cfg.xendit.webhookCallbackToken.trim() || process.env.XENDIT_CALLBACK_TOKEN || '';
+    const incomingToken = String(req.headers['x-callback-token'] || '');
+    if (configuredToken && incomingToken !== configuredToken) {
+      return res.status(401).json({ error: 'Invalid Xendit x-callback-token' });
+    }
+
+    const body = req.body || {};
+    const payloadData = body.data && typeof body.data === 'object' ? body.data : body;
+    const reference = String(
+      payloadData.reference_id ||
+        payloadData.external_id ||
+        payloadData.qr_id ||
+        body.order_id ||
+        ''
+    );
+    const xenditStatus = String(payloadData.status || body.status || '').toUpperCase();
+    const found = await findPaymentByOrderOrRef(reference);
+
+    if (!found) {
+      return res.status(404).json({ error: `Payment not found for Xendit ref ${reference}` });
+    }
+
+    if (['COMPLETED', 'SUCCEEDED', 'PAID'].includes(xenditStatus)) {
+      const settled = await settlePaymentAndBroadcast({
+        paymentId: found.payment.id,
+        externalRef: String(payloadData.id || reference),
+        provider: 'xendit',
+        source: 'webhook',
+        providerStatusRaw: xenditStatus,
+      });
+      return res.status(200).json({ received: true, settled: true, ...settled });
+    }
+
+    return res.status(200).json({ received: true, settled: false, status: xenditStatus });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Xendit webhook error',
+    });
+  }
+});
+
+// Unofficial GoBiz / GoPay Merchant Mutation Push Webhook Listener
+apiRouter.post('/webhooks/gobiz', async (req, res) => {
+  try {
+    const cfg = await getQrisConfig();
+    const configuredSecret = cfg.gobiz.webhookSecret.trim() || process.env.GOBIZ_WEBHOOK_SECRET || '';
+    const incomingSecret = String(
+      req.headers['x-gobiz-secret'] || req.headers['x-webhook-secret'] || ''
+    );
+    if (configuredSecret && incomingSecret !== configuredSecret) {
+      return res.status(401).json({ error: 'Invalid GoBiz webhook secret' });
+    }
+
+    const body = req.body || {};
+    const orderRef = String(body.order_id || body.bookingCode || body.paymentId || '');
+    const mutationAmount = Number(body.amount ?? body.credit_amount ?? body.gross_amount ?? 0);
+
+    let targetPaymentId = 0;
+    if (orderRef) {
+      const found = await findPaymentByOrderOrRef(orderRef);
+      if (found) targetPaymentId = found.payment.id;
+    }
+
+    // Reconcile by exact IDR mutation amount when GoBiz push only contains static QRIS amount
+    if (!targetPaymentId && mutationAmount > 0) {
+      const pending = await listPendingQrisPayments();
+      const exactMatch = pending.find(
+        (item) => item.payment.currency === 'IDR' && Number(item.payment.amount) === mutationAmount
+      );
+      if (exactMatch) targetPaymentId = exactMatch.payment.id;
+    }
+
+    if (!targetPaymentId) {
+      return res.status(404).json({
+        error: 'No matching pending QRIS payment found for GoBiz order_id or exact IDR mutation amount.',
+      });
+    }
+
+    const settled = await settlePaymentAndBroadcast({
+      paymentId: targetPaymentId,
+      externalRef: String(body.transaction_id || `GOBIZ-${Date.now()}`),
+      provider: 'gobiz_unofficial',
+      source: 'webhook',
+      providerStatusRaw: String(body.status || 'GOBIZ_QRIS_SETTLEMENT'),
+    });
+    res.status(200).json({ received: true, settled: true, ...settled });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'GoBiz webhook error',
     });
   }
 });
@@ -546,14 +783,34 @@ apiRouter.patch('/bookings/:id', requireAuth, async (req: AuthRequest, res) => {
     if (!updated) return res.status(404).json({ error: 'Booking not found' });
 
     if (updates.status === 'completed' && updates.deliveryDriveUrl) {
-      await logNotification({
-        bookingId,
-        channel: 'whatsapp',
-        recipient: updated.customerWhatsapp || updated.customerEmail,
-        templateKey: 'gallery_ready',
-        messagePreview: `Galeri foto ${updated.bookingCode} sudah siap di Google Drive & CDN: ${updates.deliveryDriveUrl}`,
-        status: 'sent',
-      });
+      const settings = await getPlatformSettingsRecord();
+      const waCfg = parseWhatsappGatewayConfig(settings.whatsappConfigJson);
+      const renderedMsg = renderWhatsappTemplate(
+        waCfg.messageTemplateReady ||
+          'Galeri foto {{bookingCode}} sudah siap di Google Drive & CDN: {{deliveryUrl}}',
+        {
+          customerName: updated.customerName,
+          bookingCode: updated.bookingCode,
+          deliveryUrl: updates.deliveryDriveUrl,
+        }
+      );
+      if (waCfg.autoNotifyOnDelivery && updated.customerWhatsapp) {
+        await dispatchWhatsappMessage({
+          bookingId,
+          recipient: updated.customerWhatsapp,
+          message: renderedMsg,
+          templateKey: 'gallery_ready',
+        });
+      } else {
+        await logNotification({
+          bookingId,
+          channel: 'whatsapp',
+          recipient: updated.customerWhatsapp || updated.customerEmail,
+          templateKey: 'gallery_ready',
+          messagePreview: renderedMsg,
+          status: 'sent',
+        });
+      }
     }
 
     await appendAuditLog({
@@ -664,6 +921,7 @@ apiRouter.patch('/settings', requireAuth, async (req: AuthRequest, res) => {
       'whatsappConfigJson',
       'storageConfigJson',
       'dbEndpointsJson',
+      'paymentConfigJson',
     ];
     for (const k of keys) {
       if (body[k] !== undefined) allowed[k] = body[k];
@@ -695,6 +953,17 @@ apiRouter.post('/notifications/test', requireAuth, async (req: AuthRequest, res)
     const messagePreview = String(
       req.body?.message || 'Test notifikasi otomatis LensaStudio: Jadwal sesi & invoice tersinkron.'
     );
+
+    if (channel === 'whatsapp') {
+      const dispatch = await dispatchWhatsappMessage({
+        recipient,
+        message: messagePreview,
+        templateKey: 'admin_test_dispatch',
+        overrideProvider: req.body?.provider,
+      });
+      return res.json({ dispatch });
+    }
+
     const logged = await logNotification({
       channel,
       recipient,
@@ -1829,6 +2098,116 @@ apiRouter.patch('/governance/kyc', requireAuth, async (req: AuthRequest, res) =>
   } catch (error: any) {
     res.status(resolveHttpErrorStatus(error)).json({
       error: error?.message || 'Failed to update KYC governance config',
+    });
+  }
+});
+
+// ==================== WHATSAPP MULTI-GATEWAY & SELF-HOSTED BRIDGE ====================
+
+apiRouter.post('/whatsapp/probe-node', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const nodeStatus = await probeWhatsappGatewayNode(req.body?.provider);
+    res.json({ nodeStatus });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to probe WhatsApp gateway node',
+    });
+  }
+});
+
+apiRouter.get('/whatsapp/deployment-artifacts', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const settings = await getPlatformSettingsRecord();
+    const waCfg = parseWhatsappGatewayConfig(settings.whatsappConfigJson);
+    const baseUrl = (
+      process.env.APP_URL || `${req.protocol}://${req.get('host')}`
+    ).replace(/\/$/, '');
+    const artifacts = buildWhatsappBridgeArtifacts(baseUrl, waCfg);
+    res.json(artifacts);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to generate VPS/Pterodactyl bridge artifacts',
+    });
+  }
+});
+
+apiRouter.post('/webhooks/whatsapp/:provider', async (req, res) => {
+  try {
+    const provider = String(req.params.provider || 'baileys_selfhost');
+    const settings = await getPlatformSettingsRecord();
+    const waCfg = parseWhatsappGatewayConfig(settings.whatsappConfigJson);
+
+    const incomingSecret = String(
+      req.headers['x-bridge-secret'] ||
+        req.headers['x-webhook-secret'] ||
+        (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim()
+    );
+    const expectedSecret =
+      provider === 'zapo_selfhost'
+        ? waCfg.zapo_selfhost.bridgeSecret || waCfg.webhookSharedSecret
+        : provider === 'baileys_selfhost'
+          ? waCfg.baileys_selfhost.bridgeSecret || waCfg.webhookSharedSecret
+          : waCfg.webhookSharedSecret;
+
+    if (expectedSecret && incomingSecret && incomingSecret !== expectedSecret) {
+      return res.status(401).json({ error: 'Invalid WhatsApp bridge webhook secret' });
+    }
+
+    const body = req.body || {};
+    const validProvider = [
+      'fonnte',
+      'wablas',
+      'starsender',
+      'baileys_selfhost',
+      'zapo_selfhost',
+    ].includes(provider)
+      ? (provider as any)
+      : waCfg.activeProvider;
+
+    const nextState =
+      body.state === 'connected' || body.event === 'session_connected'
+        ? 'connected'
+        : body.state === 'qr_ready' || body.event === 'qr_updated' || body.qr
+          ? 'qr_ready'
+          : body.state === 'disconnected' || body.event === 'session_disconnected'
+            ? 'disconnected'
+            : waCfg.nodeStatus?.state || 'connected';
+
+    waCfg.nodeStatus = {
+      provider: validProvider,
+      state: nextState,
+      phoneNumber: String(body.phoneNumber || waCfg.nodeStatus?.phoneNumber || waCfg.senderNumber),
+      lastHeartbeatAt: new Date().toISOString(),
+      lastQrText: body.qr ? String(body.qr) : undefined,
+      lastError: body.lastError ? String(body.lastError) : undefined,
+    };
+
+    await updatePlatformSettings({
+      whatsappConfigJson: JSON.stringify(waCfg),
+      updatedBy: `webhook:${provider}`,
+    });
+
+    await appendAuditLog({
+      actorUid: 'whatsapp-bridge',
+      actorEmail: `${provider}@bridge.lensastudio.id`,
+      actorRole: 'system',
+      action: 'WHATSAPP_BRIDGE_HEARTBEAT',
+      resourceType: 'whatsapp_gateway',
+      resourceId: provider,
+      metadata: {
+        event: body.event || 'status_sync',
+        state: nextState,
+        phoneNumber: waCfg.nodeStatus.phoneNumber,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.status(200).json({ received: true, nodeStatus: waCfg.nodeStatus });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'WhatsApp webhook error',
     });
   }
 });

@@ -33,6 +33,8 @@ import { formatRoleBadge } from '../lib/rbac.ts';
 import { DriveBackupAndCdnPanel } from './DriveBackupAndCdnPanel.tsx';
 import { CustomDomainPanel } from './CustomDomainPanel.tsx';
 import { KycAndRbacPanel } from './KycAndRbacPanel.tsx';
+import { QrisVerificationPanel } from './QrisVerificationPanel.tsx';
+import { WhatsappGatewayPanel } from './WhatsappGatewayPanel.tsx';
 import {
   AlertTriangle,
   CheckSquare,
@@ -42,7 +44,6 @@ import {
   HardDrive,
   Lock,
   Mail,
-  MessageCircle,
   Palette,
   Printer,
   Sliders,
@@ -112,7 +113,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
     resolveDefaultWorkspaceTab
   );
   const [adminSubTab, setAdminSubTab] = React.useState<
-    'overview' | 'reports' | 'infra' | 'domains' | 'kyc_rbac' | 'theme' | 'audit'
+    'overview' | 'gateways' | 'reports' | 'infra' | 'domains' | 'kyc_rbac' | 'theme' | 'audit'
   >('overview');
 
   const [selectedMerchantId, setSelectedMerchantId] = React.useState<number>(merchants[0]?.id || 1);
@@ -157,13 +158,13 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
       return {};
     }
   });
-  const [waJson, setWaJson] = React.useState(() => {
+  const waJson = React.useMemo(() => {
     try {
       return JSON.parse(platformSettings.whatsappConfigJson || '{}');
     } catch {
       return {};
     }
-  });
+  }, [platformSettings.whatsappConfigJson]);
   const [storageJson, setStorageJson] = React.useState(() => {
     try {
       return JSON.parse(platformSettings.storageConfigJson || '{}');
@@ -588,7 +589,13 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                         <td className="px-4 py-3 font-mono-tabular">
                           {b.sessionDate} · {b.startTime}
                         </td>
-                        <td className="px-4 py-3">{b.status}</td>
+                        <td className="px-4 py-3 font-mono-tabular font-medium">
+                          {b.status === 'paid' ? (
+                            <span className="text-emerald-700 dark:text-emerald-400">Paid</span>
+                          ) : (
+                            b.status
+                          )}
+                        </td>
                         <td className="px-4 py-3 text-right font-mono-tabular">
                           {formatCurrency(b.totalAmountIdr, b.totalAmountUsd, currency)}
                         </td>
@@ -743,7 +750,8 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                   >
                     <div className="space-y-1">
                       <div className="font-mono-tabular font-semibold text-[var(--text-primary)]">
-                        {b.bookingCode} · {b.sessionDate} {b.startTime} · {b.status}
+                        {b.bookingCode} · {b.sessionDate} {b.startTime} ·{' '}
+                        {b.status === 'paid' ? 'Paid' : b.status}
                       </div>
                       <div className="text-[var(--text-muted)]">
                         {b.customerName} ({b.customerWhatsapp}) · {b.venueName}
@@ -931,6 +939,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
             {(
               [
                 { id: 'overview', label: 'Cross-Merchant Ledger & Analytics' },
+                { id: 'gateways', label: 'QRIS Webhooks & WhatsApp' },
                 { id: 'reports', label: 'Monthly Auto-Reports' },
                 { id: 'infra', label: 'Env, DB, Storage & SMTP' },
                 { id: 'domains', label: `Custom Domains & SSL (${tenantDomains.length})` },
@@ -1006,6 +1015,29 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                   </table>
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* Admin: QRIS GoPay Webhooks, Poller & Multi-Gateway WhatsApp */}
+          {adminSubTab === 'gateways' && (
+            <div className="space-y-6">
+              <QrisVerificationPanel
+                language={language}
+                paymentConfigJson={platformSettings.paymentConfigJson}
+                payments={payments}
+                bookings={bookings}
+                environmentPolicy={environmentPolicy}
+                onRefreshData={onRefreshData}
+                onNotifyOk={notifyOk}
+                onNotifyErr={notifyErr}
+              />
+              <WhatsappGatewayPanel
+                language={language}
+                whatsappConfigJson={platformSettings.whatsappConfigJson}
+                onRefreshData={onRefreshData}
+                onNotifyOk={notifyOk}
+                onNotifyErr={notifyErr}
+              />
             </div>
           )}
 
@@ -1420,49 +1452,29 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                 </button>
               </div>
 
-              {/* WhatsApp Automated Notification Settings */}
-              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 space-y-4">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 font-display text-sm font-semibold">
-                    <MessageCircle className="w-4 h-4 text-[var(--accent-primary)]" />
-                    <span>WhatsApp Automated Notification Gateway</span>
+              {/* QRIS & WhatsApp Gateway Quick Link */}
+              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 flex flex-col justify-between gap-4">
+                <div className="space-y-1.5">
+                  <div className="font-display text-sm font-semibold">
+                    QRIS GoPay Webhooks &amp; Multi-Gateway WhatsApp (Fonnte / Baileys / Zapo)
                   </div>
+                  <p className="text-[var(--text-muted)] leading-relaxed">
+                    Active Gateway:{' '}
+                    <span className="font-mono-tabular font-semibold text-[var(--text-primary)]">
+                      {waJson.activeProvider || 'fonnte'}
+                    </span>{' '}
+                    · Configure Midtrans, Xendit, GoBiz Merchant pollers, Fonnte, Wablas, Starsender, and download VPS / Pterodactyl Egg bundles.
+                  </p>
+                </div>
+                <div>
                   <button
                     type="button"
-                    onClick={() => handleTestNotification('whatsapp')}
-                    className="px-2.5 py-1 rounded-md border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    onClick={() => setAdminSubTab('gateways')}
+                    className="px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer"
                   >
-                    Test WhatsApp
+                    Configure QRIS &amp; WhatsApp Gateways
                   </button>
                 </div>
-                <div className="space-y-3">
-                  <input
-                    type="text"
-                    placeholder="WhatsApp API Endpoint"
-                    value={waJson.endpointUrl || ''}
-                    onChange={(e) => setWaJson({ ...waJson, endpointUrl: e.target.value })}
-                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Sender WhatsApp Number"
-                    value={waJson.senderNumber || ''}
-                    onChange={(e) => setWaJson({ ...waJson, senderNumber: e.target.value })}
-                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleSavePlatformSettings(
-                      { whatsappConfigJson: JSON.stringify(waJson) },
-                      'WhatsApp notification gateway updated.'
-                    )
-                  }
-                  className="px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer"
-                >
-                  Save WhatsApp Gateway
-                </button>
               </div>
 
               {/* Separated Google Drive Backup (Private AppData vs Open My Drive) & Public Google Drive CDN */}
