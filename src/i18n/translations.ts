@@ -27,6 +27,7 @@ export const TRANSLATIONS: Record<
       studios: string;
       portfolio: string;
       packages: string;
+      blog: string;
       dashboard: string;
       faq: string;
       bookNow: string;
@@ -51,6 +52,8 @@ export const TRANSLATIONS: Record<
       packagesTitle: string;
       packagesSub: string;
       reviewsTitle: string;
+      blogTitle: string;
+      blogSub: string;
       moodboardTitle: string;
       moodboardSub: string;
       faqTitle: string;
@@ -90,6 +93,7 @@ export const TRANSLATIONS: Record<
       studios: 'Studio',
       portfolio: 'Portofolio',
       packages: 'Paket',
+      blog: 'Jurnal & Berita',
       dashboard: 'Dasbor',
       faq: 'FAQ',
       bookNow: 'Pesan Sesi',
@@ -116,6 +120,8 @@ export const TRANSLATIONS: Record<
       packagesTitle: 'Paket Layanan & Harga Transparan',
       packagesSub: 'Pilih paket pemotretan dengan dukungan pembayaran IDR (QRIS GoPay) maupun USD.',
       reviewsTitle: 'Ulasan Klien Terverifikasi',
+      blogTitle: 'Jurnal Editorial, Teknik & Berita Studio',
+      blogSub: 'Catatan pencahayaan, kisah klien terkurasi, serta pembaruan infrastruktur LensaStudio.',
       moodboardTitle: 'Studio Moodboard AI & Rasio Aspek',
       moodboardSub: 'Simulasikan arah pencahayaan dan komposisi bingkai sebelum hari pemotretan.',
       faqTitle: 'Pertanyaan yang Sering Diajukan',
@@ -154,6 +160,7 @@ export const TRANSLATIONS: Record<
       studios: 'Studios',
       portfolio: 'Portfolio',
       packages: 'Packages',
+      blog: 'Blog & News',
       dashboard: 'Dashboard',
       faq: 'FAQ',
       bookNow: 'Book Session',
@@ -180,6 +187,8 @@ export const TRANSLATIONS: Record<
       packagesTitle: 'Photography Packages & Pricing',
       packagesSub: 'Transparent IDR (QRIS GoPay) and USD (Card) pricing with instant booking confirmation.',
       reviewsTitle: 'Verified Client Reviews',
+      blogTitle: 'Editorial Journal & Studio News',
+      blogSub: 'Lighting essays, commissioned client field notes, and LensaStudio platform releases.',
       moodboardTitle: 'AI Moodboard & Aspect Ratio Studio',
       moodboardSub: 'Preview lighting direction and framing across cinema and editorial aspect ratios.',
       faqTitle: 'Frequently Asked Questions',

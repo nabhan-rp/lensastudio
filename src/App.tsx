@@ -24,9 +24,10 @@ import { TopBar } from './components/TopBar.tsx';
 import { PortfolioGallery, ResilientPhoto } from './components/PortfolioLightbox.tsx';
 import { BookingCheckoutModal } from './components/BookingCheckoutModal.tsx';
 import { AiConciergeAndMoodboard } from './components/AiConciergeAndMoodboard.tsx';
+import { BlogAndNewsSection } from './components/BlogAndNewsSection.tsx';
 import { DashboardWorkspace } from './components/DashboardWorkspace.tsx';
 import { TwoFactorModal } from './components/TwoFactorModal.tsx';
-import { MapPin, Star, ArrowUpRight, Check } from 'lucide-react';
+import { MapPin, Star, ArrowUpRight, Check, Globe, X } from 'lucide-react';
 
 export default function App() {
   const [data, setData] = React.useState<BootstrapPayload | null>(null);
@@ -50,10 +51,22 @@ export default function App() {
   const [user, setUser] = React.useState<UserProfile | null>(null);
   const [isSigningIn, setIsSigningIn] = React.useState(false);
   const [twoFactorModalOpen, setTwoFactorModalOpen] = React.useState(false);
-
-  const fetchBootstrap = React.useCallback(async () => {
+  const [previewTenantDomain, setPreviewTenantDomain] = React.useState<string>(() => {
     try {
-      const res = await fetch('/api/bootstrap');
+      return new URLSearchParams(window.location.search).get('tenant_domain') || '';
+    } catch {
+      return '';
+    }
+  });
+
+  const fetchBootstrap = React.useCallback(async (overridePreviewDomain?: string) => {
+    try {
+      const domainParam =
+        overridePreviewDomain !== undefined ? overridePreviewDomain : previewTenantDomain;
+      const url = domainParam
+        ? `/api/bootstrap?tenant_domain=${encodeURIComponent(domainParam)}`
+        : '/api/bootstrap';
+      const res = await fetch(url);
       const payload = (await res.json()) as BootstrapPayload & { error?: string };
       if (!res.ok) throw new Error(payload.error || 'Failed to load studio data');
       setData(payload);
@@ -72,7 +85,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [previewTenantDomain]);
 
   React.useEffect(() => {
     fetchBootstrap();
@@ -198,7 +211,7 @@ export default function App() {
           <p className="text-[var(--text-muted)]">{loadError || 'Unable to load storefront.'}</p>
           <button
             type="button"
-            onClick={fetchBootstrap}
+            onClick={() => fetchBootstrap()}
             className="px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold cursor-pointer"
           >
             Retry
@@ -208,11 +221,21 @@ export default function App() {
     );
   }
 
+  const domainResolvedMerchant = data.resolvedTenant?.merchantId
+    ? data.merchants.find((m) => m.id === data.resolvedTenant?.merchantId)
+    : undefined;
+
   const primaryStudio =
-    data.merchants.find((m) => m.id === primaryMerchantId) || data.merchants[0];
+    domainResolvedMerchant ||
+    data.merchants.find((m) => m.id === primaryMerchantId) ||
+    data.merchants[0];
+
+  const effectiveTenancyMode: TenancyMode = domainResolvedMerchant
+    ? 'single_merchant'
+    : tenancyMode;
 
   const scopedMerchants =
-    tenancyMode === 'single_merchant'
+    effectiveTenancyMode === 'single_merchant'
       ? primaryStudio
         ? [primaryStudio]
         : []
@@ -228,9 +251,25 @@ export default function App() {
   const scopedReviews = data.reviews.filter((rev) => visibleMerchantIds.has(rev.merchantId));
 
   const brandDisplayName =
-    tenancyMode === 'single_merchant' && primaryStudio
+    effectiveTenancyMode === 'single_merchant' && primaryStudio
       ? primaryStudio.studioName
       : 'LensaStudio';
+
+  const handleSelectPreviewDomain = (domain: string) => {
+    setPreviewTenantDomain(domain);
+    const url = new URL(window.location.href);
+    if (domain) {
+      url.searchParams.set('tenant_domain', domain);
+    } else {
+      url.searchParams.delete('tenant_domain');
+    }
+    window.history.replaceState({}, '', url.toString());
+    fetchBootstrap(domain);
+    if (domain) {
+      setActiveSection('storefront');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col">
@@ -254,6 +293,30 @@ export default function App() {
         studioBrandName={brandDisplayName}
       />
 
+      {data.resolvedTenant && data.resolvedTenant.matchedBy !== 'platform_default' && (
+        <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-2 text-xs">
+          <div className="mx-auto max-w-[1360px] flex flex-wrap items-center justify-between gap-2 font-mono-tabular">
+            <span className="flex items-center gap-2 text-[var(--text-primary)]">
+              <Globe className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+              <span>
+                Custom Domain Routed: <strong>{data.resolvedTenant.requestedHost}</strong> →{' '}
+                {data.resolvedTenant.studioName || `Tenant #${data.resolvedTenant.merchantId}`}
+              </span>
+            </span>
+            {data.resolvedTenant.matchedBy === 'query_preview' && (
+              <button
+                type="button"
+                onClick={() => handleSelectPreviewDomain('')}
+                className="flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Exit Domain Preview</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <main className="flex-1">
         {activeSection === 'dashboard' ? (
           <DashboardWorkspace
@@ -276,7 +339,11 @@ export default function App() {
             }}
             auditLogs={data.auditLogs}
             environmentPolicy={data.environmentPolicy}
-            onRefreshData={fetchBootstrap}
+            tenantDomains={data.tenantDomains}
+            domainErrorLogs={data.domainErrorLogs}
+            kycSubmissions={data.kycSubmissions}
+            onPreviewTenantDomain={handleSelectPreviewDomain}
+            onRefreshData={() => fetchBootstrap()}
             onThemeUpdated={(mode, xml, css) => {
               setThemeMode(mode);
               setThemeXml(xml);
@@ -295,22 +362,22 @@ export default function App() {
                 <div className="lg:col-span-6 flex flex-col justify-between py-2">
                   <div>
                     <p className="text-xs font-medium text-[var(--text-muted)]">
-                      {tenancyMode === 'single_merchant' ? t.hero.eyebrowSingle : t.hero.eyebrowMulti}
+                      {effectiveTenancyMode === 'single_merchant' ? t.hero.eyebrowSingle : t.hero.eyebrowMulti}
                     </p>
                     <h1 className="mt-4 font-editorial text-4xl sm:text-5xl lg:text-[3.5rem] font-semibold leading-[1.08] tracking-tight text-[var(--text-primary)]">
-                      {tenancyMode === 'single_merchant'
+                      {effectiveTenancyMode === 'single_merchant'
                         ? t.hero.headlineSingle
                         : t.hero.headlineMulti}
                     </h1>
                     <p className="mt-5 text-base text-[var(--text-muted)] leading-relaxed max-w-xl">
-                      {tenancyMode === 'single_merchant' ? t.hero.leadSingle : t.hero.leadMulti}
+                      {effectiveTenancyMode === 'single_merchant' ? t.hero.leadSingle : t.hero.leadMulti}
                     </p>
                   </div>
 
                   <div className="mt-8 flex flex-wrap items-center gap-4">
                     <button
                       type="button"
-                      onClick={() => openBooking(tenancyMode === 'single_merchant' ? primaryStudio?.id : undefined)}
+                      onClick={() => openBooking(effectiveTenancyMode === 'single_merchant' ? primaryStudio?.id : undefined)}
                       className="px-6 py-3 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-sm font-semibold hover:opacity-90 transition-opacity cursor-pointer"
                     >
                       {t.hero.primaryCta}
@@ -328,7 +395,7 @@ export default function App() {
                 <div className="lg:col-span-6 overflow-hidden rounded-2xl border border-[var(--border-hairline)] min-h-[340px]">
                   <ResilientPhoto
                     src={
-                      tenancyMode === 'single_merchant' && primaryStudio?.coverUrl
+                      effectiveTenancyMode === 'single_merchant' && primaryStudio?.coverUrl
                         ? primaryStudio.coverUrl
                         : '/src/assets/images/hero_editorial_studio_1795157744580.jpg'
                     }
@@ -342,7 +409,7 @@ export default function App() {
               <div className="mt-12 grid grid-cols-2 lg:grid-cols-4 gap-6 border-t border-[var(--border-hairline)] pt-8">
                 <div>
                   <div className="font-mono-tabular text-2xl font-semibold text-[var(--text-primary)]">
-                    {tenancyMode === 'single_merchant' ? '1 Flagship' : `${data.merchants.length} Studios`}
+                    {effectiveTenancyMode === 'single_merchant' ? '1 Flagship' : `${data.merchants.length} Studios`}
                   </div>
                   <div className="mt-1 text-xs text-[var(--text-muted)]">{t.hero.kpiStudios}</div>
                 </div>
@@ -375,14 +442,14 @@ export default function App() {
               <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-10">
                 <div>
                   <h2 className="font-editorial text-3xl font-semibold text-[var(--text-primary)]">
-                    {tenancyMode === 'single_merchant'
+                    {effectiveTenancyMode === 'single_merchant'
                       ? primaryStudio?.studioName || 'LensaStudio Flagship'
                       : language === 'id'
                         ? 'Studio Fotografi Terkurasi'
                         : 'Curated Partner Studios'}
                   </h2>
                   <p className="mt-1.5 text-sm text-[var(--text-muted)]">
-                    {tenancyMode === 'single_merchant'
+                    {effectiveTenancyMode === 'single_merchant'
                       ? primaryStudio?.tagline || t.hero.leadSingle
                       : language === 'id'
                         ? 'Arsitektur multi-tenant terisolasi — pilih studio untuk menyaring portofolio & paket.'
@@ -390,7 +457,7 @@ export default function App() {
                   </p>
                 </div>
 
-                {tenancyMode === 'saas_multi' && selectedMerchantFilter !== 'all' && (
+                {effectiveTenancyMode === 'saas_multi' && selectedMerchantFilter !== 'all' && (
                   <button
                     type="button"
                     onClick={() => setSelectedMerchantFilter('all')}
@@ -401,7 +468,7 @@ export default function App() {
                 )}
               </div>
 
-              {(tenancyMode === 'single_merchant' ? (primaryStudio ? [primaryStudio] : []) : data.merchants).length === 0 ? (
+              {(effectiveTenancyMode === 'single_merchant' ? (primaryStudio ? [primaryStudio] : []) : data.merchants).length === 0 ? (
                 <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 text-xs text-[var(--text-muted)]">
                   {language === 'id'
                     ? 'Data studio demo disembunyikan pada mode Production. Tambahkan studio nyata melalui SQL atau alihkan mode lingkungan di Dashboard Admin.'
@@ -410,7 +477,7 @@ export default function App() {
               ) : null}
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                {(tenancyMode === 'single_merchant' ? (primaryStudio ? [primaryStudio] : []) : data.merchants).map((studio) => {
+                {(effectiveTenancyMode === 'single_merchant' ? (primaryStudio ? [primaryStudio] : []) : data.merchants).map((studio) => {
                   const isFiltered = selectedMerchantFilter === studio.id;
                   return (
                     <article
@@ -452,7 +519,7 @@ export default function App() {
                           <span className="truncate">{studio.city}</span>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          {tenancyMode === 'saas_multi' && (
+                          {effectiveTenancyMode === 'saas_multi' && (
                             <button
                               type="button"
                               onClick={() =>
@@ -589,6 +656,23 @@ export default function App() {
               </div>
             </section>
 
+            {/* Editorial Blog, Studio News & Configurable 3-Mode Comments */}
+            <BlogAndNewsSection
+              language={language}
+              posts={data.blogPosts || []}
+              comments={data.blogComments || []}
+              merchants={data.merchants}
+              platformSettings={data.platformSettings}
+              user={user}
+              scopedMerchantId={
+                domainResolvedMerchant
+                  ? domainResolvedMerchant.id
+                  : selectedMerchantFilter
+              }
+              onRefreshData={() => fetchBootstrap()}
+              onSignIn={handleSignIn}
+            />
+
             {/* AI Concierge, Aspect Ratio Moodboard Studio & FAQ */}
             <AiConciergeAndMoodboard language={language} />
           </>
@@ -598,7 +682,7 @@ export default function App() {
       <footer className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] py-8">
         <div className="mx-auto max-w-[1360px] px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[var(--text-muted)]">
           <div>
-            &copy; {new Date().getFullYear()} {brandDisplayName}. {tenancyMode === 'saas_multi' ? 'Multi-Tenant Photography OS' : 'Flagship Studio Edition'}.
+            &copy; {new Date().getFullYear()} {brandDisplayName}. {effectiveTenancyMode === 'saas_multi' ? 'Multi-Tenant Photography OS' : 'Flagship Studio Edition'}.
           </div>
           <div className="flex items-center gap-6">
             <a href="/sitemap.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[var(--text-primary)]">
@@ -624,8 +708,8 @@ export default function App() {
         merchants={data.merchants}
         packages={data.packages}
         bookings={data.bookings}
-        tenancyMode={tenancyMode}
-        primaryMerchantId={primaryMerchantId}
+        tenancyMode={effectiveTenancyMode}
+        primaryMerchantId={primaryStudio?.id || primaryMerchantId}
         initialMerchantId={bookingMerchantId}
         initialPackageId={bookingPackageId}
         language={language}

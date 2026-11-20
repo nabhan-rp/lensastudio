@@ -15,7 +15,10 @@ export const users = pgTable('users', {
   email: text('email').notNull(),
   fullName: text('full_name').notNull().default(''),
   avatarUrl: text('avatar_url').notNull().default(''),
-  role: text('role').notNull().default('customer'), // 'admin' | 'photographer' | 'customer'
+  role: text('role').notNull().default('customer'), // 'super_admin' | 'admin' | 'merchant' | 'photographer' | 'staff' | 'customer' | 'public'
+  staffDepartment: text('staff_department').notNull().default(''), // 'helper' | 'marketing' | 'tech_support' | 'operations' | 'moderator'
+  assignedMerchantId: integer('assigned_merchant_id'),
+  kycStatus: text('kyc_status').notNull().default('unverified'), // 'unverified' | 'pending' | 'verified' | 'rejected'
   twoFactorEnabled: boolean('two_factor_enabled').notNull().default(false),
   twoFactorSecret: text('two_factor_secret').notNull().default(''),
   preferredLang: text('preferred_lang').notNull().default('id'), // 'id' | 'en'
@@ -164,6 +167,8 @@ export const platformSettings = pgTable('platform_settings', {
   whatsappConfigJson: text('whatsapp_config_json').notNull().default('{}'),
   storageConfigJson: text('storage_config_json').notNull().default('{}'),
   dbEndpointsJson: text('db_endpoints_json').notNull().default('{}'),
+  kycConfigJson: text('kyc_config_json').notNull().default('{}'),
+  blogConfigJson: text('blog_config_json').notNull().default('{}'),
   updatedBy: text('updated_by').notNull().default('system'),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -179,6 +184,90 @@ export const auditLogs = pgTable('audit_logs', {
   metadataJson: text('metadata_json').notNull().default('{}'),
   ipAddress: text('ip_address').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const tenantDomains = pgTable('tenant_domains', {
+  id: serial('id').primaryKey(),
+  merchantId: integer('merchant_id')
+    .references(() => merchants.id, { onDelete: 'cascade' })
+    .notNull(),
+  domain: text('domain').notNull().unique(),
+  isPrimary: boolean('is_primary').notNull().default(false),
+  verificationMethod: text('verification_method').notNull().default('cname_txt'),
+  verificationToken: text('verification_token').notNull(),
+  expectedTarget: text('expected_target').notNull().default('edge.lensastudio.id'),
+  dnsStatus: text('dns_status').notNull().default('pending'),
+  sslStatus: text('ssl_status').notNull().default('pending'),
+  sslIssuer: text('ssl_issuer').notNull().default(''),
+  sslExpiresAt: text('ssl_expires_at').notNull().default(''),
+  propagationJson: text('propagation_json').notNull().default('{}'),
+  lastCheckedAt: text('last_checked_at').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const domainErrorLogs = pgTable('domain_error_logs', {
+  id: serial('id').primaryKey(),
+  domainId: integer('domain_id')
+    .references(() => tenantDomains.id, { onDelete: 'cascade' })
+    .notNull(),
+  domain: text('domain').notNull(),
+  checkStage: text('check_stage').notNull(),
+  severity: text('severity').notNull().default('error'),
+  errorCode: text('error_code').notNull(),
+  message: text('message').notNull(),
+  remediationHint: text('remediation_hint').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const blogPosts = pgTable('blog_posts', {
+  id: serial('id').primaryKey(),
+  merchantId: integer('merchant_id'),
+  slug: text('slug').notNull().unique(),
+  title: text('title').notNull(),
+  excerpt: text('excerpt').notNull(),
+  content: text('content').notNull(),
+  coverUrl: text('cover_url').notNull(),
+  category: text('category').notNull().default('Studio News'),
+  authorUid: text('author_uid').notNull(),
+  authorName: text('author_name').notNull(),
+  authorRole: text('author_role').notNull().default('admin'),
+  status: text('status').notNull().default('published'),
+  publishedAt: text('published_at').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const blogComments = pgTable('blog_comments', {
+  id: serial('id').primaryKey(),
+  postId: integer('post_id')
+    .references(() => blogPosts.id, { onDelete: 'cascade' })
+    .notNull(),
+  authorUid: text('author_uid').notNull().default('public'),
+  authorName: text('author_name').notNull(),
+  authorEmail: text('author_email').notNull().default(''),
+  authorRole: text('author_role').notNull().default('public'),
+  content: text('content').notNull(),
+  status: text('status').notNull().default('approved'),
+  moderatedBy: text('moderated_by').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const kycSubmissions = pgTable('kyc_submissions', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid').notNull(),
+  merchantId: integer('merchant_id'),
+  provider: text('provider').notNull().default('verihubs'),
+  applicantId: text('applicant_id').notNull(),
+  documentType: text('document_type').notNull().default('ktp'),
+  maskedIdNumber: text('masked_id_number').notNull(),
+  fullName: text('full_name').notNull(),
+  submissionMode: text('submission_mode').notNull().default('sandbox'),
+  status: text('status').notNull().default('in_review'),
+  riskScore: integer('risk_score').notNull().default(10),
+  checksSummaryJson: text('checks_summary_json').notNull().default('{}'),
+  webhookPayloadJson: text('webhook_payload_json').notNull().default('{}'),
+  reviewedBy: text('reviewed_by').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
 export const merchantsRelations = relations(merchants, ({ many }) => ({

@@ -1,5 +1,70 @@
 {
-  "users": [],
+  "users": [
+    {
+      "id": 101,
+      "uid": "seed-photographer-1",
+      "email": "rama@ateliernusantara.id",
+      "fullName": "Rama Wijaya",
+      "avatarUrl": "/src/assets/images/avatar_studio_lead_1795157744975.jpg",
+      "role": "merchant",
+      "staffDepartment": "",
+      "assignedMerchantId": 1,
+      "kycStatus": "verified",
+      "twoFactorEnabled": true,
+      "twoFactorSecret": "",
+      "preferredLang": "id",
+      "preferredCurrency": "IDR",
+      "createdAt": "2026-11-02T08:00:00.000Z"
+    },
+    {
+      "id": 102,
+      "uid": "seed-staff-marketing",
+      "email": "nadine.marketing@lensastudio.id",
+      "fullName": "Nadine Halim",
+      "avatarUrl": "",
+      "role": "staff",
+      "staffDepartment": "marketing",
+      "assignedMerchantId": 2,
+      "kycStatus": "verified",
+      "twoFactorEnabled": false,
+      "twoFactorSecret": "",
+      "preferredLang": "id",
+      "preferredCurrency": "IDR",
+      "createdAt": "2026-11-03T08:00:00.000Z"
+    },
+    {
+      "id": 103,
+      "uid": "seed-staff-tech",
+      "email": "fajar.devops@lensastudio.id",
+      "fullName": "Fajar Pratama",
+      "avatarUrl": "",
+      "role": "staff",
+      "staffDepartment": "tech_support",
+      "assignedMerchantId": null,
+      "kycStatus": "verified",
+      "twoFactorEnabled": true,
+      "twoFactorSecret": "",
+      "preferredLang": "en",
+      "preferredCurrency": "IDR",
+      "createdAt": "2026-11-03T09:00:00.000Z"
+    },
+    {
+      "id": 104,
+      "uid": "seed-staff-helper",
+      "email": "bagus.crew@ateliernusantara.id",
+      "fullName": "Bagus Setiawan",
+      "avatarUrl": "",
+      "role": "staff",
+      "staffDepartment": "helper",
+      "assignedMerchantId": 1,
+      "kycStatus": "pending",
+      "twoFactorEnabled": false,
+      "twoFactorSecret": "",
+      "preferredLang": "id",
+      "preferredCurrency": "IDR",
+      "createdAt": "2026-11-05T09:00:00.000Z"
+    }
+  ],
   "merchants": [
     {
       "id": 1,
@@ -360,6 +425,8 @@
     "whatsappConfigJson": "{\"provider\":\"Meta Cloud API / Fonnte Webhook\",\"endpointUrl\":\"https://api.fonnte.com/send\",\"senderNumber\":\"+6281100009999\",\"autoNotifyBooking\":true,\"autoNotifyReminder\":true}",
     "storageConfigJson": "{\"primaryDriver\":\"google_drive\",\"backupDriver\":\"google_drive_backup\",\"cdnBaseUrl\":\"https://cdn.lensastudio.id\",\"cdnProvider\":\"Google Drive CDN + Cloudflare R2\",\"s3Endpoint\":\"https://s3.ap-southeast-1.amazonaws.com\",\"s3Bucket\":\"lensastudio-raw-archive\",\"gcsBucket\":\"gs://lensastudio-backups\",\"azureContainer\":\"lensastudio-media\",\"googleDriveCdn\":{\"enabled\":true,\"folderName\":\"LensaStudio_CDN_Public\",\"folderId\":\"\",\"autoShareEveryone\":true,\"publicDomainPrefix\":\"https://drive.google.com/uc?export=view&id=\",\"lastUploadAt\":\"\"},\"googleDriveBackup\":{\"enabled\":true,\"isPrivateAppDataBackup\":true,\"visibilityMode\":\"private_appdata\",\"openFolderName\":\"LensaStudio_Backups\",\"openFolderId\":\"\",\"includeFullSnapshot\":true,\"appManagedOnly\":true,\"lastBackupAt\":\"\",\"lastBackupFileId\":\"\"}}",
     "dbEndpointsJson": "{\"activeDriver\":\"cloudsql_postgresql\",\"primaryHost\":\"/app/cloudsql/...:asia-southeast1:ai-studio-3b1b862e\",\"readReplicaUrl\":\"\",\"serverlessTarget\":\"vercel_node_edge\",\"vercelCompatible\":true,\"netlifyCompatible\":true,\"cloudflareCompatible\":true,\"awsLambdaCompatible\":true}",
+    "kycConfigJson": "{\"defaultProvider\":\"verihubs\",\"requireMerchantKyc\":true,\"tenantOverrides\":{\"2\":\"sumsub\",\"3\":\"vida\"},\"webhookBasePath\":\"/api/webhooks/kyc\"}",
+    "blogConfigJson": "{\"defaultCommentPolicy\":\"instant_publish\",\"tenantOverrides\":{\"2\":\"approval_required\"},\"allowGuestRead\":true}",
     "updatedBy": "system"
   },
   "auditLogs": [
@@ -386,6 +453,226 @@
       "metadataJson": "{\"driver\":\"google_drive\"}",
       "ipAddress": "103.10.22.4",
       "createdAt": "2026-11-18T11:00:00.000Z"
+    }
+  ],
+  "tenantDomains": [
+    {
+      "id": 1,
+      "merchantId": 1,
+      "domain": "booking.ateliernusantara.id",
+      "isPrimary": true,
+      "verificationMethod": "cname_txt",
+      "verificationToken": "lensastudio-verify=atelier-9a81f4c2",
+      "expectedTarget": "edge.lensastudio.id",
+      "dnsStatus": "verified",
+      "sslStatus": "active",
+      "sslIssuer": "Let's Encrypt E6",
+      "sslExpiresAt": "2027-02-15T00:00:00.000Z",
+      "propagationJson": "{\"aRecords\":[\"34.101.142.88\"],\"cnameRecords\":[\"edge.lensastudio.id\"],\"txtMatched\":true,\"cnameMatched\":true,\"tlsAuthorized\":true,\"tlsProtocol\":\"TLSv1.3\",\"tlsDaysRemaining\":87,\"propagation\":[{\"resolverName\":\"Cloudflare (Global Anycast)\",\"resolverIp\":\"1.1.1.1\",\"status\":\"propagated\",\"answers\":[\"edge.lensastudio.id\"],\"latencyMs\":18},{\"resolverName\":\"Google Public DNS\",\"resolverIp\":\"8.8.8.8\",\"status\":\"propagated\",\"answers\":[\"edge.lensastudio.id\"],\"latencyMs\":24},{\"resolverName\":\"Quad9 Security DNS\",\"resolverIp\":\"9.9.9.9\",\"status\":\"propagated\",\"answers\":[\"edge.lensastudio.id\"],\"latencyMs\":31}]}",
+      "lastCheckedAt": "2026-11-19T14:20:00.000Z",
+      "createdAt": "2026-11-08T09:00:00.000Z"
+    },
+    {
+      "id": 2,
+      "merchantId": 2,
+      "domain": "studio.monoform.co.id",
+      "isPrimary": true,
+      "verificationMethod": "cname_txt",
+      "verificationToken": "lensastudio-verify=monoform-71b0d8e9",
+      "expectedTarget": "edge.lensastudio.id",
+      "dnsStatus": "misconfigured",
+      "sslStatus": "error",
+      "sslIssuer": "",
+      "sslExpiresAt": "",
+      "propagationJson": "{\"aRecords\":[],\"cnameRecords\":[\"parking.registrar.example\"],\"txtMatched\":false,\"cnameMatched\":false,\"tlsAuthorized\":false,\"propagation\":[{\"resolverName\":\"Cloudflare (Global Anycast)\",\"resolverIp\":\"1.1.1.1\",\"status\":\"mismatch\",\"answers\":[\"parking.registrar.example\"],\"latencyMs\":21},{\"resolverName\":\"Google Public DNS\",\"resolverIp\":\"8.8.8.8\",\"status\":\"mismatch\",\"answers\":[\"parking.registrar.example\"],\"latencyMs\":27},{\"resolverName\":\"Quad9 Security DNS\",\"resolverIp\":\"9.9.9.9\",\"status\":\"missing\",\"answers\":[],\"latencyMs\":42}]}",
+      "lastCheckedAt": "2026-11-19T16:10:00.000Z",
+      "createdAt": "2026-11-18T10:30:00.000Z"
+    }
+  ],
+  "domainErrorLogs": [
+    {
+      "id": 1,
+      "domainId": 2,
+      "domain": "studio.monoform.co.id",
+      "checkStage": "dns_cname",
+      "severity": "error",
+      "errorCode": "CNAME_TARGET_MISMATCH",
+      "message": "CNAME points to [parking.registrar.example] instead of edge.lensastudio.id.",
+      "remediationHint": "Update the CNAME target for studio.monoform.co.id to edge.lensastudio.id and set TTL to 300s.",
+      "createdAt": "2026-11-19T16:10:00.000Z"
+    },
+    {
+      "id": 2,
+      "domainId": 2,
+      "domain": "studio.monoform.co.id",
+      "checkStage": "ssl_handshake",
+      "severity": "error",
+      "errorCode": "ERR_TLS_CERT_ALTNAME_INVALID",
+      "message": "TLS certificate CN does not cover studio.monoform.co.id.",
+      "remediationHint": "Verify CNAME pointing first so Caddy/Certbot On-Demand TLS completes ACME HTTP-01 challenge.",
+      "createdAt": "2026-11-19T16:10:02.000Z"
+    }
+  ],
+  "blogPosts": [
+    {
+      "id": 1,
+      "merchantId": 2,
+      "slug": "parabolic-lighting-editorial-lookbooks-jakarta",
+      "title": "Shaping Architectural Shadow with Large Parabolic Modifiers in Kemang",
+      "excerpt": "How Monoform Studio balances tungsten key lighting against raw concrete surfaces for high-fashion lookbooks.",
+      "content": "When photographing textured linen and tailored silhouettes against raw poured concrete, harsh specular highlights quickly flatten mid-tone detail. By feathering a 133cm parabolic modifier 45 degrees off-axis and introducing a subtle warm tungsten fill, skin tones preserve natural warmth while shadows retain deep micro-contrast.\n\nClients attending our Kemang stage review live tethered captures calibrated to ICC archival profiles before selecting final masters delivered via Google Drive CDN.",
+      "coverUrl": "/src/assets/images/blog_lighting_editorial_1795162239941.jpg",
+      "category": "Gear & Lighting",
+      "authorUid": "seed-photographer-2",
+      "authorName": "Damar Pradipta",
+      "authorRole": "photographer",
+      "status": "published",
+      "publishedAt": "2026-11-16T08:00:00.000Z",
+      "createdAt": "2026-11-16T08:00:00.000Z"
+    },
+    {
+      "id": 2,
+      "merchantId": null,
+      "slug": "archival-color-workflow-client-galleries",
+      "title": "Inside Our 48-Hour Archival Color Pipeline & White-Label Cloud Delivery",
+      "excerpt": "From medium-format DNG ingest and reference-grade calibration to zero-compression Google Drive CDN galleries.",
+      "content": "Modern photography clients expect both gallery-grade permanence and instant cloud access. Every studio on LensaStudio pairs calibrated reference grading with dual-mode Google Drive backup and public CDN edge links.\n\nStudios running Multi-Tenant SaaS mode can also bind their own custom domain (such as booking.ateliernusantara.id) with automated DNS/TLS diagnostics so every client gallery feels natively branded.",
+      "coverUrl": "/src/assets/images/blog_heritage_archival_1795162238667.jpg",
+      "category": "Platform Updates",
+      "authorUid": "system",
+      "authorName": "LensaStudio Editorial",
+      "authorRole": "super_admin",
+      "status": "published",
+      "publishedAt": "2026-11-18T10:00:00.000Z",
+      "createdAt": "2026-11-18T10:00:00.000Z"
+    },
+    {
+      "id": 3,
+      "merchantId": 1,
+      "slug": "twilight-courtyard-ubud-wedding-notes",
+      "title": "Field Notes: Timing Lantern Courtyards During Bali Monsoon Season",
+      "excerpt": "Managing blue-hour ambient transitions and dual-photographer coverage during intimate heritage ceremonies in Ubud.",
+      "content": "Shooting heritage courtyard weddings in Bali requires balancing fleeting tropical blue hour with warm handmade paper lanterns. Our lead photographers split focal lengths cleanly—55mm medium format on portraits and 35mm f/1.4 documentary frames tracking family movement.",
+      "coverUrl": "/src/assets/images/portfolio_wedding_bali_1795157743863.jpg",
+      "category": "Client Stories",
+      "authorUid": "seed-photographer-1",
+      "authorName": "Rama Wijaya",
+      "authorRole": "merchant",
+      "status": "published",
+      "publishedAt": "2026-11-14T15:30:00.000Z",
+      "createdAt": "2026-11-14T15:30:00.000Z"
+    }
+  ],
+  "blogComments": [
+    {
+      "id": 6,
+      "postId": 2,
+      "authorUid": "guest-1795162888980",
+      "authorName": "Guest Blocked",
+      "authorEmail": "",
+      "authorRole": "public",
+      "content": "Should require Google SSO.",
+      "status": "approved",
+      "moderatedBy": "auto_policy",
+      "createdAt": "2026-11-20T08:21:28.980Z"
+    },
+    {
+      "id": 5,
+      "postId": 3,
+      "authorUid": "guest-1795162888967",
+      "authorName": "Guest Instant",
+      "authorEmail": "",
+      "authorRole": "public",
+      "content": "Platform update notes look great.",
+      "status": "approved",
+      "moderatedBy": "auto_policy",
+      "createdAt": "2026-11-20T08:21:28.968Z"
+    },
+    {
+      "id": 4,
+      "postId": 1,
+      "authorUid": "guest-1795162876082",
+      "authorName": "Verification Reader",
+      "authorEmail": "",
+      "authorRole": "public",
+      "content": "Editorial lighting breakdown is spot on.",
+      "status": "pending",
+      "moderatedBy": "",
+      "createdAt": "2026-11-20T08:21:16.083Z"
+    },
+    {
+      "id": 1,
+      "postId": 1,
+      "authorUid": "public",
+      "authorName": "Siti Rahmawati",
+      "authorEmail": "siti.rahma@example.com",
+      "authorRole": "public",
+      "content": "Penjelasan rasio jarak modifier 45 derajatnya sangat membantu untuk sesi lookbook minggu depan!",
+      "status": "approved",
+      "moderatedBy": "system",
+      "createdAt": "2026-11-17T09:15:00.000Z"
+    },
+    {
+      "id": 2,
+      "postId": 2,
+      "authorUid": "seed-customer-1",
+      "authorName": "Nadia Kusuma",
+      "authorEmail": "nadia.kusuma@example.com",
+      "authorRole": "customer",
+      "content": "Can confirm we got our Ubud gallery preview link within 36 hours via Google Drive CDN.",
+      "status": "approved",
+      "moderatedBy": "system",
+      "createdAt": "2026-11-18T14:00:00.000Z"
+    },
+    {
+      "id": 3,
+      "postId": 1,
+      "authorUid": "public",
+      "authorName": "Kevin Wijaya",
+      "authorEmail": "kevin.w@example.com",
+      "authorRole": "public",
+      "content": "Apakah studio Kemang juga menyediakan sewa tether station dan monitor Eizo untuk klien agensi?",
+      "status": "pending",
+      "moderatedBy": "",
+      "createdAt": "2026-11-19T18:20:00.000Z"
+    }
+  ],
+  "kycSubmissions": [
+    {
+      "id": 1,
+      "userUid": "seed-photographer-1",
+      "merchantId": 1,
+      "provider": "verihubs",
+      "applicantId": "VERIHUBS-91A2B4C8",
+      "documentType": "ktp",
+      "maskedIdNumber": "51**********0004",
+      "fullName": "Rama Wijaya (Atelier Nusantara)",
+      "submissionMode": "sandbox",
+      "status": "verified",
+      "riskScore": 6,
+      "checksSummaryJson": "{\"provider\":\"verihubs\",\"nikValidation\":\"matched_dukcapil\",\"liveness\":\"passed\",\"faceMatch\":\"98.4%\"}",
+      "webhookPayloadJson": "{\"event\":\"verification.completed\",\"applicant_id\":\"VERIHUBS-91A2B4C8\",\"status\":\"verified\"}",
+      "reviewedBy": "admin@lensastudio.id",
+      "createdAt": "2026-11-04T10:00:00.000Z",
+      "updatedAt": "2026-11-04T10:05:00.000Z"
+    },
+    {
+      "id": 2,
+      "userUid": "seed-photographer-2",
+      "merchantId": 2,
+      "provider": "sumsub",
+      "applicantId": "SUMSUB-66D1E9F0",
+      "documentType": "npwp",
+      "maskedIdNumber": "09**********2100",
+      "fullName": "PT Monoform Visual Jakarta",
+      "submissionMode": "sandbox",
+      "status": "in_review",
+      "riskScore": 14,
+      "checksSummaryJson": "{\"provider\":\"sumsub\",\"kybRegistry\":\"verified\",\"amlScreening\":\"clear\",\"uboverification\":\"awaiting_webhook\"}",
+      "webhookPayloadJson": "{\"event\":\"applicantPending\",\"applicantId\":\"SUMSUB-66D1E9F0\"}",
+      "reviewedBy": "",
+      "createdAt": "2026-11-18T12:40:00.000Z",
+      "updatedAt": "2026-11-18T12:40:00.000Z"
     }
   ]
 }

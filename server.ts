@@ -15,16 +15,22 @@ export async function createServer() {
 
   app.use('/api', apiRouter);
 
-  // Dynamic SEO Sitemap generated from active merchants & packages
+  // Dynamic SEO Sitemap generated from active merchants & published blog articles
   app.get('/sitemap.xml', async (req, res) => {
     try {
       const baseUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
-      const data = await getBootstrapData();
+      const data = await getBootstrapData({
+        requestedHost: String(req.get('x-forwarded-host') || req.get('host') || ''),
+        previewDomainQuery: String(req.query.tenant_domain || ''),
+      });
       const now = new Date().toISOString().split('T')[0];
 
-      const staticUrls = ['/', '/portfolio', '/faq', '/dashboard'];
+      const staticUrls = ['/', '/portfolio', '/blog', '/faq', '/dashboard'];
       const merchantUrls = data.merchants.map((m) => `/studio/${m.slug}`);
-      const allUrls = [...staticUrls, ...merchantUrls];
+      const blogUrls = (data.blogPosts || [])
+        .filter((b) => b.status === 'published')
+        .map((b) => `/blog/${b.slug}`);
+      const allUrls = [...staticUrls, ...merchantUrls, ...blogUrls];
 
       const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -33,7 +39,7 @@ ${allUrls
     (u) => `  <url>
     <loc>${baseUrl}${u}</loc>
     <lastmod>${now}</lastmod>
-    <changefreq>${u === '/' ? 'daily' : 'weekly'}</changefreq>
+    <changefreq>${u === '/' || u === '/blog' ? 'daily' : 'weekly'}</changefreq>
     <priority>${u === '/' ? '1.0' : '0.8'}</priority>
   </url>`
   )
@@ -100,19 +106,32 @@ async function injectSeoMetadata(html: string, urlPath: string, req: express.Req
   try {
     const baseUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
     const canonical = `${baseUrl}${urlPath.split('?')[0]}`;
-    const data = await getBootstrapData();
+    const data = await getBootstrapData({
+      requestedHost: String(req.get('x-forwarded-host') || req.get('host') || ''),
+      previewDomainQuery: String(req.query.tenant_domain || ''),
+    });
     const isSingle = data.platformSettings.tenancyMode === 'single_merchant';
+    const domainMerchant = data.resolvedTenant?.merchantId
+      ? data.merchants.find((m) => m.id === data.resolvedTenant?.merchantId)
+      : undefined;
     const primaryStudio =
-      data.merchants.find((m) => m.id === data.platformSettings.primaryMerchantId) || data.merchants[0];
+      domainMerchant ||
+      data.merchants.find((m) => m.id === data.platformSettings.primaryMerchantId) ||
+      data.merchants[0];
+
+    const resolvedName =
+      domainMerchant?.studioName ||
+      (isSingle && primaryStudio ? primaryStudio.studioName : 'LensaStudio');
 
     const schemaJson = {
       '@context': 'https://schema.org',
       '@type': 'WebApplication',
-      name: isSingle && primaryStudio ? primaryStudio.studioName : 'LensaStudio',
+      name: resolvedName,
       applicationCategory: 'PhotographyBookingPlatform',
       operatingSystem: 'All',
       url: canonical,
       description:
+        domainMerchant?.tagline ||
         'Photography booking marketplace and studio OS with QRIS GoPay, Stripe, Google Calendar sync, and cloud gallery delivery.',
       offers: {
         '@type': 'AggregateOffer',
@@ -125,6 +144,7 @@ async function injectSeoMetadata(html: string, urlPath: string, req: express.Req
     const metaBlock = `
     <link rel="canonical" href="${canonical}" />
     <meta property="og:url" content="${canonical}" />
+    <meta property="og:title" content="${resolvedName}" />
     <script type="application/ld+json">${JSON.stringify(schemaJson)}</script>`;
 
     return html.replace('<!--SSR_META-->', metaBlock).replace('<!--SSR_APP-->', '');

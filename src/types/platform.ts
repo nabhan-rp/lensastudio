@@ -1,9 +1,37 @@
-export type UserRole = 'admin' | 'photographer' | 'customer';
+export type UserRole =
+  | 'super_admin'
+  | 'admin'
+  | 'merchant'
+  | 'photographer'
+  | 'staff'
+  | 'customer'
+  | 'public';
+
+export type StaffDepartment =
+  | 'helper'
+  | 'marketing'
+  | 'tech_support'
+  | 'operations'
+  | 'moderator'
+  | '';
+
 export type TenancyMode = 'saas_multi' | 'single_merchant';
 export type ThemeMode = 'system' | 'day' | 'night';
 export type AppLanguage = 'id' | 'en';
 export type AppCurrency = 'IDR' | 'USD';
 export type PaymentGateway = 'qris_gopay' | 'midtrans' | 'xendit' | 'stripe';
+
+export type KycProviderId =
+  | 'verihubs'
+  | 'vida'
+  | 'sumsub'
+  | 'stripe_identity'
+  | 'persona';
+
+export type BlogCommentPolicy =
+  | 'instant_publish'
+  | 'approval_required'
+  | 'sso_required';
 
 export interface UserProfile {
   id: number;
@@ -12,6 +40,9 @@ export interface UserProfile {
   fullName: string;
   avatarUrl: string;
   role: UserRole;
+  staffDepartment?: StaffDepartment;
+  assignedMerchantId?: number | null;
+  kycStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
   twoFactorEnabled: boolean;
   preferredLang: AppLanguage;
   preferredCurrency: AppCurrency;
@@ -136,6 +167,8 @@ export interface PlatformSettings {
   whatsappConfigJson: string;
   storageConfigJson: string;
   dbEndpointsJson: string;
+  kycConfigJson?: string;
+  blogConfigJson?: string;
   updatedBy: string;
 }
 
@@ -217,6 +250,136 @@ export interface EnvironmentPolicy {
   dbDriverActive: 'postgresql' | 'json_fallback';
 }
 
+export interface DomainPropagationResolverResult {
+  resolverName: string;
+  resolverIp: string;
+  status: 'propagated' | 'mismatch' | 'missing' | 'error';
+  answers: string[];
+  latencyMs: number;
+  error?: string;
+}
+
+export interface DomainDiagnosticsSnapshot {
+  aRecords: string[];
+  aaaaRecords: string[];
+  cnameRecords: string[];
+  txtRecords: string[];
+  cnameMatched: boolean;
+  txtMatched: boolean;
+  aMatched: boolean;
+  tlsProtocol?: string;
+  tlsAuthorized?: boolean;
+  tlsIssuer?: string;
+  tlsSubjectCN?: string;
+  tlsValidTo?: string;
+  tlsDaysRemaining?: number;
+  propagation: DomainPropagationResolverResult[];
+}
+
+export interface TenantDomain {
+  id: number;
+  merchantId: number;
+  domain: string;
+  isPrimary: boolean;
+  verificationMethod: 'cname_txt' | 'a_record_txt';
+  verificationToken: string;
+  expectedTarget: string;
+  dnsStatus: 'pending' | 'verified' | 'misconfigured' | 'failed';
+  sslStatus: 'pending' | 'active' | 'expiring_soon' | 'error';
+  sslIssuer: string;
+  sslExpiresAt: string;
+  propagationJson: string;
+  lastCheckedAt: string;
+  createdAt: string;
+}
+
+export interface DomainErrorLog {
+  id: number;
+  domainId: number;
+  domain: string;
+  checkStage:
+    | 'dns_a'
+    | 'dns_cname'
+    | 'dns_txt'
+    | 'ssl_handshake'
+    | 'propagation'
+    | 'http_routing';
+  severity: 'warning' | 'error';
+  errorCode: string;
+  message: string;
+  remediationHint: string;
+  createdAt: string;
+}
+
+export interface BlogPost {
+  id: number;
+  merchantId?: number | null;
+  slug: string;
+  title: string;
+  excerpt: string;
+  content: string;
+  coverUrl: string;
+  category: 'Studio News' | 'Gear & Lighting' | 'Client Stories' | 'Platform Updates';
+  authorUid: string;
+  authorName: string;
+  authorRole: string;
+  status: 'draft' | 'published';
+  publishedAt: string;
+  createdAt: string;
+}
+
+export interface BlogComment {
+  id: number;
+  postId: number;
+  authorUid: string;
+  authorName: string;
+  authorEmail: string;
+  authorRole: string;
+  content: string;
+  status: 'approved' | 'pending' | 'rejected';
+  moderatedBy: string;
+  createdAt: string;
+}
+
+export interface KycSubmission {
+  id: number;
+  userUid: string;
+  merchantId?: number | null;
+  provider: KycProviderId;
+  applicantId: string;
+  documentType: 'ktp' | 'passport' | 'sim' | 'npwp';
+  maskedIdNumber: string;
+  fullName: string;
+  submissionMode: 'live_api' | 'sandbox';
+  status: 'pending' | 'in_review' | 'verified' | 'rejected';
+  riskScore: number;
+  checksSummaryJson: string;
+  webhookPayloadJson: string;
+  reviewedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface KycGovernanceConfig {
+  defaultProvider: KycProviderId;
+  requireMerchantKyc: boolean;
+  tenantOverrides: Record<string, KycProviderId>;
+  webhookBasePath: string;
+}
+
+export interface BlogGovernanceConfig {
+  defaultCommentPolicy: BlogCommentPolicy;
+  tenantOverrides: Record<string, BlogCommentPolicy>;
+  allowGuestRead: boolean;
+}
+
+export interface ResolvedTenantContext {
+  matchedBy: 'custom_domain' | 'query_preview' | 'platform_default';
+  requestedHost: string;
+  merchantId?: number | null;
+  studioName?: string;
+}
+
 export interface BootstrapPayload {
   merchants: Merchant[];
   packages: PackageItem[];
@@ -228,4 +391,10 @@ export interface BootstrapPayload {
   platformSettings: PlatformSettings;
   auditLogs: AuditLog[];
   environmentPolicy?: EnvironmentPolicy;
+  tenantDomains?: TenantDomain[];
+  domainErrorLogs?: DomainErrorLog[];
+  blogPosts?: BlogPost[];
+  blogComments?: BlogComment[];
+  kycSubmissions?: KycSubmission[];
+  resolvedTenant?: ResolvedTenantContext;
 }

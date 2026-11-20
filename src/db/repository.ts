@@ -1,10 +1,15 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { desc, eq } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   auditLogs,
+  blogComments,
+  blogPosts,
   bookings,
+  domainErrorLogs,
+  kycSubmissions,
   merchants,
   notificationsLog,
   packages,
@@ -12,6 +17,7 @@ import {
   platformSettings,
   portfolioItems,
   reviews,
+  tenantDomains,
   users,
 } from './schema.ts';
 import { INITIAL_SEED } from './seed-data.ts';
@@ -22,7 +28,14 @@ import {
   normalizeAppEnv,
   resolveEnvironmentPolicy,
 } from '../lib/env-policy.ts';
-import type { AppEnvironmentMode, EnvironmentPolicy } from '../types/platform.ts';
+import type {
+  AppEnvironmentMode,
+  EnvironmentPolicy,
+  KycProviderId,
+  ResolvedTenantContext,
+  StaffDepartment,
+  UserRole,
+} from '../types/platform.ts';
 
 export class StrictSqlUnavailableError extends Error {
   status = 503;
@@ -50,6 +63,9 @@ interface FallbackStore {
     fullName: string;
     avatarUrl: string;
     role: string;
+    staffDepartment: string;
+    assignedMerchantId: number | null;
+    kycStatus: string;
     twoFactorEnabled: boolean;
     twoFactorSecret: string;
     preferredLang: string;
@@ -65,6 +81,11 @@ interface FallbackStore {
   notificationsLog: typeof INITIAL_SEED.notificationsLog;
   platformSettings: typeof INITIAL_SEED.platformSettings;
   auditLogs: typeof INITIAL_SEED.auditLogs;
+  tenantDomains: typeof INITIAL_SEED.tenantDomains;
+  domainErrorLogs: typeof INITIAL_SEED.domainErrorLogs;
+  blogPosts: Array<Omit<(typeof INITIAL_SEED.blogPosts)[number], 'merchantId'> & { merchantId: number | null }>;
+  blogComments: typeof INITIAL_SEED.blogComments;
+  kycSubmissions: Array<Omit<(typeof INITIAL_SEED.kycSubmissions)[number], 'merchantId'> & { merchantId: number | null }>;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
@@ -107,10 +128,56 @@ function loadFallbackStore(allowSeed = true): FallbackStore {
   if (memoryStore) return memoryStore;
   try {
     if (fs.existsSync(STORE_PATH)) {
-      const raw = fs.readFileSync(STORE_PATH, 'utf-8');
-      memoryStore = JSON.parse(raw) as FallbackStore;
+      const raw = JSON.parse(fs.readFileSync(STORE_PATH, 'utf-8')) as Partial<FallbackStore>;
+      let migrated = false;
+      const hydrated: FallbackStore = {
+        users: Array.isArray(raw.users)
+          ? raw.users.map((u) => ({
+              ...u,
+              staffDepartment: u.staffDepartment ?? '',
+              assignedMerchantId: u.assignedMerchantId ?? null,
+              kycStatus: u.kycStatus ?? 'unverified',
+            }))
+          : [],
+        merchants: raw.merchants ?? (allowSeed ? structuredClone(INITIAL_SEED.merchants) : []),
+        packages: raw.packages ?? (allowSeed ? structuredClone(INITIAL_SEED.packages) : []),
+        portfolioItems:
+          raw.portfolioItems ?? (allowSeed ? structuredClone(INITIAL_SEED.portfolioItems) : []),
+        bookings: raw.bookings ?? (allowSeed ? structuredClone(INITIAL_SEED.bookings) : []),
+        payments: raw.payments ?? (allowSeed ? structuredClone(INITIAL_SEED.payments) : []),
+        reviews: raw.reviews ?? (allowSeed ? structuredClone(INITIAL_SEED.reviews) : []),
+        notificationsLog:
+          raw.notificationsLog ?? (allowSeed ? structuredClone(INITIAL_SEED.notificationsLog) : []),
+        platformSettings: {
+          ...structuredClone(INITIAL_SEED.platformSettings),
+          ...(raw.platformSettings || {}),
+          kycConfigJson:
+            raw.platformSettings?.kycConfigJson || INITIAL_SEED.platformSettings.kycConfigJson,
+          blogConfigJson:
+            raw.platformSettings?.blogConfigJson || INITIAL_SEED.platformSettings.blogConfigJson,
+        },
+        auditLogs: raw.auditLogs ?? (allowSeed ? structuredClone(INITIAL_SEED.auditLogs) : []),
+        tenantDomains:
+          raw.tenantDomains ?? (allowSeed ? structuredClone(INITIAL_SEED.tenantDomains) : []),
+        domainErrorLogs:
+          raw.domainErrorLogs ?? (allowSeed ? structuredClone(INITIAL_SEED.domainErrorLogs) : []),
+        blogPosts: raw.blogPosts ?? (allowSeed ? structuredClone(INITIAL_SEED.blogPosts) : []),
+        blogComments:
+          raw.blogComments ?? (allowSeed ? structuredClone(INITIAL_SEED.blogComments) : []),
+        kycSubmissions:
+          raw.kycSubmissions ?? (allowSeed ? structuredClone(INITIAL_SEED.kycSubmissions) : []),
+      };
+      if (hydrated.users.length === 0 && allowSeed) {
+        hydrated.users = structuredClone(INITIAL_SEED.demoCrewUsers);
+        migrated = true;
+      }
+      if (!raw.tenantDomains || !raw.blogPosts || !raw.kycSubmissions) {
+        migrated = true;
+      }
+      memoryStore = hydrated;
       const fromStore = extractModeFromDbJson(memoryStore?.platformSettings?.dbEndpointsJson);
       if (fromStore) cachedAppEnvMode = fromStore;
+      if (migrated) saveFallbackStore(memoryStore);
       return memoryStore;
     }
   } catch {
@@ -118,7 +185,7 @@ function loadFallbackStore(allowSeed = true): FallbackStore {
   }
   memoryStore = allowSeed
     ? {
-        users: [],
+        users: structuredClone(INITIAL_SEED.demoCrewUsers),
         merchants: structuredClone(INITIAL_SEED.merchants),
         packages: structuredClone(INITIAL_SEED.packages),
         portfolioItems: structuredClone(INITIAL_SEED.portfolioItems),
@@ -128,6 +195,11 @@ function loadFallbackStore(allowSeed = true): FallbackStore {
         notificationsLog: structuredClone(INITIAL_SEED.notificationsLog),
         platformSettings: structuredClone(INITIAL_SEED.platformSettings),
         auditLogs: structuredClone(INITIAL_SEED.auditLogs),
+        tenantDomains: structuredClone(INITIAL_SEED.tenantDomains),
+        domainErrorLogs: structuredClone(INITIAL_SEED.domainErrorLogs),
+        blogPosts: structuredClone(INITIAL_SEED.blogPosts),
+        blogComments: structuredClone(INITIAL_SEED.blogComments),
+        kycSubmissions: structuredClone(INITIAL_SEED.kycSubmissions),
       }
     : {
         users: [],
@@ -140,6 +212,11 @@ function loadFallbackStore(allowSeed = true): FallbackStore {
         notificationsLog: [],
         platformSettings: structuredClone(INITIAL_SEED.platformSettings),
         auditLogs: [],
+        tenantDomains: [],
+        domainErrorLogs: [],
+        blogPosts: [],
+        blogComments: [],
+        kycSubmissions: [],
       };
   saveFallbackStore(memoryStore);
   return memoryStore;
@@ -238,6 +315,8 @@ async function ensurePgSeeded(allowSeed: boolean) {
       whatsappConfigJson: INITIAL_SEED.platformSettings.whatsappConfigJson,
       storageConfigJson: INITIAL_SEED.platformSettings.storageConfigJson,
       dbEndpointsJson: INITIAL_SEED.platformSettings.dbEndpointsJson,
+      kycConfigJson: INITIAL_SEED.platformSettings.kycConfigJson,
+      blogConfigJson: INITIAL_SEED.platformSettings.blogConfigJson,
       updatedBy: 'seed',
     });
   }
@@ -309,14 +388,17 @@ export async function upsertUserSession(params: {
   return withPgOrFallback(
     async () => {
       const existing = await db.select().from(users).where(eq(users.uid, params.uid)).limit(1);
-      const isFirstAdmin = params.email.toLowerCase().includes('nabhanraflipratama');
+      const isSuperOwner = params.email.toLowerCase().includes('nabhanraflipratama');
       if (existing.length > 0) {
+        const nextRole =
+          isSuperOwner && existing[0].role === 'admin' ? 'super_admin' : existing[0].role;
         const [updated] = await db
           .update(users)
           .set({
             email: params.email,
             fullName: params.fullName || existing[0].fullName,
             avatarUrl: params.avatarUrl || existing[0].avatarUrl,
+            role: nextRole,
           })
           .where(eq(users.uid, params.uid))
           .returning();
@@ -329,7 +411,10 @@ export async function upsertUserSession(params: {
           email: params.email,
           fullName: params.fullName || params.email.split('@')[0],
           avatarUrl: params.avatarUrl || '',
-          role: isFirstAdmin ? 'admin' : 'customer',
+          role: isSuperOwner ? 'super_admin' : 'customer',
+          staffDepartment: '',
+          assignedMerchantId: null,
+          kycStatus: 'unverified',
           preferredLang: 'id',
           preferredCurrency: 'IDR',
         })
@@ -341,24 +426,34 @@ export async function upsertUserSession(params: {
       return { ...inserted, createdAt: toIso(inserted.createdAt) };
     },
     (store) => {
+      const isSuperOwner = params.email.toLowerCase().includes('nabhanraflipratama');
       const idx = store.users.findIndex((u) => u.uid === params.uid);
       if (idx >= 0) {
+        const nextRole =
+          isSuperOwner && store.users[idx].role === 'admin'
+            ? 'super_admin'
+            : store.users[idx].role;
         store.users[idx] = {
           ...store.users[idx],
           email: params.email,
           fullName: params.fullName || store.users[idx].fullName,
           avatarUrl: params.avatarUrl || store.users[idx].avatarUrl,
+          role: nextRole,
         };
         saveFallbackStore(store);
         return store.users[idx];
       }
+      const nonSeedUsers = store.users.filter((u) => !u.uid.startsWith('seed-'));
       const newUser = {
-        id: store.users.length + 1,
+        id: store.users.length ? Math.max(...store.users.map((u) => u.id)) + 1 : 1,
         uid: params.uid,
         email: params.email,
         fullName: params.fullName || params.email.split('@')[0],
         avatarUrl: params.avatarUrl || '',
-        role: store.users.length === 0 || params.email.toLowerCase().includes('nabhanraflipratama') ? 'admin' : 'customer',
+        role: nonSeedUsers.length === 0 || isSuperOwner ? 'super_admin' : 'customer',
+        staffDepartment: '',
+        assignedMerchantId: null,
+        kycStatus: 'unverified',
         twoFactorEnabled: false,
         twoFactorSecret: '',
         preferredLang: 'id',
@@ -392,16 +487,26 @@ export async function listUsers() {
   );
 }
 
-export async function updateUserRole(uid: string, role: 'admin' | 'photographer' | 'customer') {
+export async function updateUserRole(
+  uid: string,
+  role: UserRole,
+  staffDepartment?: StaffDepartment,
+  assignedMerchantId?: number | null
+) {
   return withPgOrFallback(
     async () => {
-      const [updated] = await db.update(users).set({ role }).where(eq(users.uid, uid)).returning();
+      const updatePayload: Record<string, any> = { role };
+      if (staffDepartment !== undefined) updatePayload.staffDepartment = staffDepartment;
+      if (assignedMerchantId !== undefined) updatePayload.assignedMerchantId = assignedMerchantId;
+      const [updated] = await db.update(users).set(updatePayload).where(eq(users.uid, uid)).returning();
       return updated ? { ...updated, createdAt: toIso(updated.createdAt) } : null;
     },
     (store) => {
       const u = store.users.find((x) => x.uid === uid);
       if (!u) return null;
       u.role = role;
+      if (staffDepartment !== undefined) u.staffDepartment = staffDepartment;
+      if (assignedMerchantId !== undefined) u.assignedMerchantId = assignedMerchantId;
       saveFallbackStore(store);
       return u;
     }
@@ -429,7 +534,61 @@ export async function updateUserTwoFactor(uid: string, enabled: boolean, secret:
   );
 }
 
-export async function getBootstrapData() {
+function buildResolvedTenantContext(
+  merchantsList: Array<{ id: number; studioName: string }>,
+  domainsList: Array<{ domain: string; merchantId: number }>,
+  requestedHost?: string,
+  previewDomainQuery?: string
+): ResolvedTenantContext {
+  const cleanPreview = String(previewDomainQuery || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .split('/')[0]
+    .split(':')[0];
+
+  if (cleanPreview) {
+    const matched = domainsList.find((d) => d.domain.toLowerCase() === cleanPreview);
+    if (matched) {
+      const merchant = merchantsList.find((m) => m.id === matched.merchantId);
+      return {
+        matchedBy: 'query_preview',
+        requestedHost: cleanPreview,
+        merchantId: matched.merchantId,
+        studioName: merchant?.studioName,
+      };
+    }
+  }
+
+  const cleanHost = String(requestedHost || '')
+    .trim()
+    .toLowerCase()
+    .split(':')[0];
+
+  if (cleanHost && cleanHost !== 'localhost' && !cleanHost.endsWith('.run.app')) {
+    const matched = domainsList.find((d) => d.domain.toLowerCase() === cleanHost);
+    if (matched) {
+      const merchant = merchantsList.find((m) => m.id === matched.merchantId);
+      return {
+        matchedBy: 'custom_domain',
+        requestedHost: cleanHost,
+        merchantId: matched.merchantId,
+        studioName: merchant?.studioName,
+      };
+    }
+  }
+
+  return {
+    matchedBy: 'platform_default',
+    requestedHost: cleanHost || 'localhost',
+    merchantId: null,
+  };
+}
+
+export async function getBootstrapData(options?: {
+  requestedHost?: string;
+  previewDomainQuery?: string;
+}) {
   const prePolicy = resolveEnvironmentPolicy(getEffectiveAppEnvMode(), lastDbDriverActive);
 
   return withPgOrFallback(
@@ -445,6 +604,11 @@ export async function getBootstrapData() {
         allNotifications,
         settingsRows,
         allLogs,
+        allDomains,
+        allDomainErrors,
+        allBlogPosts,
+        allBlogComments,
+        allKycSubmissions,
       ] = await Promise.all([
         db.select().from(merchants),
         db.select().from(packages),
@@ -455,6 +619,11 @@ export async function getBootstrapData() {
         db.select().from(notificationsLog).orderBy(desc(notificationsLog.sentAt)),
         db.select().from(platformSettings).limit(1),
         db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(50),
+        db.select().from(tenantDomains).orderBy(desc(tenantDomains.createdAt)),
+        db.select().from(domainErrorLogs).orderBy(desc(domainErrorLogs.createdAt)).limit(80),
+        db.select().from(blogPosts).orderBy(desc(blogPosts.createdAt)),
+        db.select().from(blogComments).orderBy(desc(blogComments.createdAt)),
+        db.select().from(kycSubmissions).orderBy(desc(kycSubmissions.createdAt)),
       ]);
       const rawSettings = settingsRows[0];
       const normalizedSettings = rawSettings
@@ -469,6 +638,8 @@ export async function getBootstrapData() {
             whatsappConfigJson: rawSettings.whatsappConfigJson,
             storageConfigJson: rawSettings.storageConfigJson,
             dbEndpointsJson: rawSettings.dbEndpointsJson,
+            kycConfigJson: rawSettings.kycConfigJson || INITIAL_SEED.platformSettings.kycConfigJson,
+            blogConfigJson: rawSettings.blogConfigJson || INITIAL_SEED.platformSettings.blogConfigJson,
             updatedBy: rawSettings.updatedBy,
           }
         : INITIAL_SEED.platformSettings;
@@ -487,8 +658,11 @@ export async function getBootstrapData() {
         : allBookings.filter((b) => !b.customerUid.startsWith('seed-'));
       const visibleBookingIds = new Set(visibleBookings.map((b) => b.id));
 
+      const normalizedMerchants = visibleMerchants.map(({ createdAt: _c, ...rest }) => rest);
+      const normalizedDomains = allDomains.map((d) => ({ ...d, createdAt: toIso(d.createdAt) }));
+
       return {
-        merchants: visibleMerchants.map(({ createdAt: _c, ...rest }) => rest),
+        merchants: normalizedMerchants,
         packages: (policy.autoSeedDemoData
           ? allPackages
           : allPackages.filter((p) => !seedMerchantIds.has(p.merchantId))
@@ -529,6 +703,21 @@ export async function getBootstrapData() {
           ...l,
           createdAt: toIso(l.createdAt),
         })),
+        tenantDomains: normalizedDomains,
+        domainErrorLogs: allDomainErrors.map((e) => ({ ...e, createdAt: toIso(e.createdAt) })),
+        blogPosts: allBlogPosts.map((b) => ({ ...b, createdAt: toIso(b.createdAt) })),
+        blogComments: allBlogComments.map((c) => ({ ...c, createdAt: toIso(c.createdAt) })),
+        kycSubmissions: allKycSubmissions.map((k) => ({
+          ...k,
+          createdAt: toIso(k.createdAt),
+          updatedAt: toIso(k.updatedAt),
+        })),
+        resolvedTenant: buildResolvedTenantContext(
+          normalizedMerchants,
+          normalizedDomains,
+          options?.requestedHost,
+          options?.previewDomainQuery
+        ),
         environmentPolicy: policy,
       };
     },
@@ -571,6 +760,19 @@ export async function getBootstrapData() {
           : store.notificationsLog.filter((n) => !n.bookingId || visibleBookingIds.has(n.bookingId)),
         platformSettings: store.platformSettings,
         auditLogs: store.auditLogs,
+        tenantDomains: store.tenantDomains,
+        domainErrorLogs: store.domainErrorLogs,
+        blogPosts: store.blogPosts,
+        blogComments: store.blogComments,
+        kycSubmissions: policy.autoSeedDemoData
+          ? store.kycSubmissions
+          : store.kycSubmissions.filter((k) => !k.userUid.startsWith('seed-')),
+        resolvedTenant: buildResolvedTenantContext(
+          visibleMerchants,
+          store.tenantDomains,
+          options?.requestedHost,
+          options?.previewDomainQuery
+        ),
         environmentPolicy: policy,
       };
     },
@@ -1058,6 +1260,8 @@ export async function updatePlatformSettings(
     whatsappConfigJson: string;
     storageConfigJson: string;
     dbEndpointsJson: string;
+    kycConfigJson: string;
+    blogConfigJson: string;
     updatedBy: string;
   }>
 ) {
@@ -1263,3 +1467,572 @@ export async function restoreFullSnapshot(snapshot: {
     }
   );
 }
+
+// ==================== MULTI-TENANT CUSTOM DOMAINS & ERROR LOGS ====================
+
+export async function listTenantDomains() {
+  return withPgOrFallback(
+    async () => {
+      const [domains, logs] = await Promise.all([
+        db.select().from(tenantDomains).orderBy(desc(tenantDomains.createdAt)),
+        db.select().from(domainErrorLogs).orderBy(desc(domainErrorLogs.createdAt)).limit(80),
+      ]);
+      return {
+        domains: domains.map((d) => ({ ...d, createdAt: toIso(d.createdAt) })),
+        errorLogs: logs.map((e) => ({ ...e, createdAt: toIso(e.createdAt) })),
+      };
+    },
+    (store) => ({
+      domains: store.tenantDomains,
+      errorLogs: store.domainErrorLogs,
+    })
+  );
+}
+
+export async function getTenantDomainById(id: number) {
+  return withPgOrFallback(
+    async () => {
+      const rows = await db.select().from(tenantDomains).where(eq(tenantDomains.id, id)).limit(1);
+      return rows[0] ? { ...rows[0], createdAt: toIso(rows[0].createdAt) } : null;
+    },
+    (store) => store.tenantDomains.find((d) => d.id === id) ?? null
+  );
+}
+
+export async function resolveTenantByDomain(domainHost: string) {
+  const clean = domainHost.trim().toLowerCase().split(':')[0];
+  return withPgOrFallback(
+    async () => {
+      const rows = await db.select().from(tenantDomains).where(eq(tenantDomains.domain, clean)).limit(1);
+      return rows[0] ? { ...rows[0], createdAt: toIso(rows[0].createdAt) } : null;
+    },
+    (store) => store.tenantDomains.find((d) => d.domain.toLowerCase() === clean) ?? null
+  );
+}
+
+export async function createTenantDomain(input: {
+  merchantId: number;
+  domain: string;
+  verificationMethod: 'cname_txt' | 'a_record_txt';
+  expectedTarget: string;
+  isPrimary?: boolean;
+}) {
+  const token = `lensastudio-verify=${crypto.randomBytes(6).toString('hex')}`;
+  return withPgOrFallback(
+    async () => {
+      const [inserted] = await db
+        .insert(tenantDomains)
+        .values({
+          merchantId: input.merchantId,
+          domain: input.domain,
+          isPrimary: Boolean(input.isPrimary),
+          verificationMethod: input.verificationMethod,
+          verificationToken: token,
+          expectedTarget: input.expectedTarget,
+          dnsStatus: 'pending',
+          sslStatus: 'pending',
+        })
+        .returning();
+      return { ...inserted, createdAt: toIso(inserted.createdAt) };
+    },
+    (store) => {
+      if (store.tenantDomains.some((d) => d.domain.toLowerCase() === input.domain.toLowerCase())) {
+        throw new Error(`Custom domain "${input.domain}" is already registered.`);
+      }
+      const next = {
+        id: store.tenantDomains.length
+          ? Math.max(...store.tenantDomains.map((d) => d.id)) + 1
+          : 1,
+        merchantId: input.merchantId,
+        domain: input.domain,
+        isPrimary: Boolean(input.isPrimary),
+        verificationMethod: input.verificationMethod,
+        verificationToken: token,
+        expectedTarget: input.expectedTarget,
+        dnsStatus: 'pending',
+        sslStatus: 'pending',
+        sslIssuer: '',
+        sslExpiresAt: '',
+        propagationJson: '{}',
+        lastCheckedAt: '',
+        createdAt: new Date().toISOString(),
+      };
+      store.tenantDomains.unshift(next);
+      saveFallbackStore(store);
+      return next;
+    }
+  );
+}
+
+export async function saveTenantDomainDiagnostics(
+  domainId: number,
+  domainName: string,
+  payload: {
+    dnsStatus: string;
+    sslStatus: string;
+    sslIssuer: string;
+    sslExpiresAt: string;
+    propagationJson: string;
+    errors: Array<{
+      checkStage: string;
+      severity: string;
+      errorCode: string;
+      message: string;
+      remediationHint: string;
+    }>;
+  }
+) {
+  const nowIso = new Date().toISOString();
+  return withPgOrFallback(
+    async () => {
+      const [updated] = await db
+        .update(tenantDomains)
+        .set({
+          dnsStatus: payload.dnsStatus,
+          sslStatus: payload.sslStatus,
+          sslIssuer: payload.sslIssuer,
+          sslExpiresAt: payload.sslExpiresAt,
+          propagationJson: payload.propagationJson,
+          lastCheckedAt: nowIso,
+        })
+        .where(eq(tenantDomains.id, domainId))
+        .returning();
+
+      const insertedErrors = [];
+      for (const err of payload.errors) {
+        const [row] = await db
+          .insert(domainErrorLogs)
+          .values({
+            domainId,
+            domain: domainName,
+            checkStage: err.checkStage,
+            severity: err.severity,
+            errorCode: err.errorCode,
+            message: err.message,
+            remediationHint: err.remediationHint,
+          })
+          .returning();
+        insertedErrors.push({ ...row, createdAt: toIso(row.createdAt) });
+      }
+
+      return {
+        domain: updated ? { ...updated, createdAt: toIso(updated.createdAt) } : null,
+        newErrors: insertedErrors,
+      };
+    },
+    (store) => {
+      const idx = store.tenantDomains.findIndex((d) => d.id === domainId);
+      if (idx === -1) return { domain: null, newErrors: [] };
+      store.tenantDomains[idx] = {
+        ...store.tenantDomains[idx],
+        dnsStatus: payload.dnsStatus,
+        sslStatus: payload.sslStatus,
+        sslIssuer: payload.sslIssuer,
+        sslExpiresAt: payload.sslExpiresAt,
+        propagationJson: payload.propagationJson,
+        lastCheckedAt: nowIso,
+      };
+      const newErrors = payload.errors.map((err, i) => ({
+        id:
+          (store.domainErrorLogs.length
+            ? Math.max(...store.domainErrorLogs.map((l) => l.id))
+            : 0) +
+          i +
+          1,
+        domainId,
+        domain: domainName,
+        checkStage: err.checkStage,
+        severity: err.severity,
+        errorCode: err.errorCode,
+        message: err.message,
+        remediationHint: err.remediationHint,
+        createdAt: nowIso,
+      }));
+      store.domainErrorLogs.unshift(...newErrors);
+      store.domainErrorLogs = store.domainErrorLogs.slice(0, 120);
+      saveFallbackStore(store);
+      return { domain: store.tenantDomains[idx], newErrors };
+    }
+  );
+}
+
+export async function deleteTenantDomain(id: number) {
+  return withPgOrFallback(
+    async () => {
+      const [deleted] = await db
+        .delete(tenantDomains)
+        .where(eq(tenantDomains.id, id))
+        .returning();
+      return deleted ? { deleted: true, id } : null;
+    },
+    (store) => {
+      const exists = store.tenantDomains.some((d) => d.id === id);
+      if (!exists) return null;
+      store.tenantDomains = store.tenantDomains.filter((d) => d.id !== id);
+      store.domainErrorLogs = store.domainErrorLogs.filter((l) => l.domainId !== id);
+      saveFallbackStore(store);
+      return { deleted: true, id };
+    }
+  );
+}
+
+// ==================== EDITORIAL BLOG & NEWS + COMMENTS ====================
+
+export async function createBlogPost(input: {
+  merchantId?: number | null;
+  title: string;
+  excerpt: string;
+  content: string;
+  coverUrl: string;
+  category: string;
+  authorUid: string;
+  authorName: string;
+  authorRole: string;
+  status: 'draft' | 'published';
+}) {
+  const baseSlug = input.title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '')
+    .slice(0, 60);
+  const slug = `${baseSlug || 'journal'}-${Math.floor(100 + Math.random() * 899)}`;
+  const nowIso = new Date().toISOString();
+
+  return withPgOrFallback(
+    async () => {
+      const [inserted] = await db
+        .insert(blogPosts)
+        .values({
+          merchantId: input.merchantId ?? null,
+          slug,
+          title: input.title,
+          excerpt: input.excerpt,
+          content: input.content,
+          coverUrl: input.coverUrl,
+          category: input.category,
+          authorUid: input.authorUid,
+          authorName: input.authorName,
+          authorRole: input.authorRole,
+          status: input.status,
+          publishedAt: nowIso,
+        })
+        .returning();
+      return { ...inserted, createdAt: toIso(inserted.createdAt) };
+    },
+    (store) => {
+      const post = {
+        id: store.blogPosts.length ? Math.max(...store.blogPosts.map((p) => p.id)) + 1 : 1,
+        merchantId: input.merchantId ?? null,
+        slug,
+        title: input.title,
+        excerpt: input.excerpt,
+        content: input.content,
+        coverUrl: input.coverUrl,
+        category: input.category,
+        authorUid: input.authorUid,
+        authorName: input.authorName,
+        authorRole: input.authorRole,
+        status: input.status,
+        publishedAt: nowIso,
+        createdAt: nowIso,
+      };
+      store.blogPosts.unshift(post);
+      saveFallbackStore(store);
+      return post;
+    }
+  );
+}
+
+export async function updateBlogPostStatus(id: number, status: 'draft' | 'published') {
+  return withPgOrFallback(
+    async () => {
+      const [updated] = await db
+        .update(blogPosts)
+        .set({ status })
+        .where(eq(blogPosts.id, id))
+        .returning();
+      return updated ? { ...updated, createdAt: toIso(updated.createdAt) } : null;
+    },
+    (store) => {
+      const post = store.blogPosts.find((p) => p.id === id);
+      if (!post) return null;
+      post.status = status;
+      saveFallbackStore(store);
+      return post;
+    }
+  );
+}
+
+export async function getBlogPostById(id: number) {
+  return withPgOrFallback(
+    async () => {
+      const rows = await db.select().from(blogPosts).where(eq(blogPosts.id, id)).limit(1);
+      return rows[0] ? { ...rows[0], createdAt: toIso(rows[0].createdAt) } : null;
+    },
+    (store) => store.blogPosts.find((p) => p.id === id) ?? null
+  );
+}
+
+export async function createBlogComment(input: {
+  postId: number;
+  authorUid: string;
+  authorName: string;
+  authorEmail: string;
+  authorRole: string;
+  content: string;
+  status: 'approved' | 'pending';
+}) {
+  return withPgOrFallback(
+    async () => {
+      const [inserted] = await db
+        .insert(blogComments)
+        .values({
+          postId: input.postId,
+          authorUid: input.authorUid,
+          authorName: input.authorName,
+          authorEmail: input.authorEmail,
+          authorRole: input.authorRole,
+          content: input.content,
+          status: input.status,
+          moderatedBy: input.status === 'approved' ? 'auto_policy' : '',
+        })
+        .returning();
+      return { ...inserted, createdAt: toIso(inserted.createdAt) };
+    },
+    (store) => {
+      const comment = {
+        id: store.blogComments.length
+          ? Math.max(...store.blogComments.map((c) => c.id)) + 1
+          : 1,
+        postId: input.postId,
+        authorUid: input.authorUid,
+        authorName: input.authorName,
+        authorEmail: input.authorEmail,
+        authorRole: input.authorRole,
+        content: input.content,
+        status: input.status,
+        moderatedBy: input.status === 'approved' ? 'auto_policy' : '',
+        createdAt: new Date().toISOString(),
+      };
+      store.blogComments.unshift(comment);
+      saveFallbackStore(store);
+      return comment;
+    }
+  );
+}
+
+export async function moderateBlogComment(
+  id: number,
+  status: 'approved' | 'rejected',
+  moderatedBy: string
+) {
+  return withPgOrFallback(
+    async () => {
+      const [updated] = await db
+        .update(blogComments)
+        .set({ status, moderatedBy })
+        .where(eq(blogComments.id, id))
+        .returning();
+      return updated ? { ...updated, createdAt: toIso(updated.createdAt) } : null;
+    },
+    (store) => {
+      const c = store.blogComments.find((x) => x.id === id);
+      if (!c) return null;
+      c.status = status;
+      c.moderatedBy = moderatedBy;
+      saveFallbackStore(store);
+      return c;
+    }
+  );
+}
+
+export async function deleteBlogComment(id: number) {
+  return withPgOrFallback(
+    async () => {
+      const [deleted] = await db
+        .delete(blogComments)
+        .where(eq(blogComments.id, id))
+        .returning();
+      return deleted ? { deleted: true, id } : null;
+    },
+    (store) => {
+      const before = store.blogComments.length;
+      store.blogComments = store.blogComments.filter((c) => c.id !== id);
+      if (store.blogComments.length === before) return null;
+      saveFallbackStore(store);
+      return { deleted: true, id };
+    }
+  );
+}
+
+// ==================== EXTERNAL KYC VERIFICATION SUBMISSIONS ====================
+
+export async function listKycSubmissions() {
+  return withPgOrFallback(
+    async () => {
+      const rows = await db.select().from(kycSubmissions).orderBy(desc(kycSubmissions.createdAt));
+      return rows.map((k) => ({
+        ...k,
+        createdAt: toIso(k.createdAt),
+        updatedAt: toIso(k.updatedAt),
+      }));
+    },
+    (store) => store.kycSubmissions
+  );
+}
+
+export async function createKycSubmission(input: {
+  userUid: string;
+  merchantId?: number | null;
+  provider: KycProviderId;
+  applicantId: string;
+  documentType: 'ktp' | 'passport' | 'sim' | 'npwp';
+  maskedIdNumber: string;
+  fullName: string;
+  submissionMode: 'live_api' | 'sandbox';
+  status: 'pending' | 'in_review' | 'verified' | 'rejected';
+  riskScore: number;
+  checksSummaryJson: string;
+  webhookPayloadJson: string;
+}) {
+  const nowIso = new Date().toISOString();
+  return withPgOrFallback(
+    async () => {
+      const [inserted] = await db
+        .insert(kycSubmissions)
+        .values({
+          userUid: input.userUid,
+          merchantId: input.merchantId ?? null,
+          provider: input.provider,
+          applicantId: input.applicantId,
+          documentType: input.documentType,
+          maskedIdNumber: input.maskedIdNumber,
+          fullName: input.fullName,
+          submissionMode: input.submissionMode,
+          status: input.status,
+          riskScore: input.riskScore,
+          checksSummaryJson: input.checksSummaryJson,
+          webhookPayloadJson: input.webhookPayloadJson,
+        })
+        .returning();
+
+      const nextUserKycStatus = input.status === 'verified' ? 'verified' : 'pending';
+      await db
+        .update(users)
+        .set({ kycStatus: nextUserKycStatus })
+        .where(eq(users.uid, input.userUid));
+
+      return {
+        ...inserted,
+        createdAt: toIso(inserted.createdAt),
+        updatedAt: toIso(inserted.updatedAt),
+      };
+    },
+    (store) => {
+      const sub = {
+        id: store.kycSubmissions.length
+          ? Math.max(...store.kycSubmissions.map((k) => k.id)) + 1
+          : 1,
+        userUid: input.userUid,
+        merchantId: input.merchantId ?? null,
+        provider: input.provider,
+        applicantId: input.applicantId,
+        documentType: input.documentType,
+        maskedIdNumber: input.maskedIdNumber,
+        fullName: input.fullName,
+        submissionMode: input.submissionMode,
+        status: input.status,
+        riskScore: input.riskScore,
+        checksSummaryJson: input.checksSummaryJson,
+        webhookPayloadJson: input.webhookPayloadJson,
+        reviewedBy: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      store.kycSubmissions.unshift(sub);
+      const u = store.users.find((x) => x.uid === input.userUid);
+      if (u) {
+        u.kycStatus = input.status === 'verified' ? 'verified' : 'pending';
+      }
+      saveFallbackStore(store);
+      return sub;
+    }
+  );
+}
+
+export async function updateKycSubmissionStatus(params: {
+  id?: number;
+  applicantId?: string;
+  status: 'pending' | 'in_review' | 'verified' | 'rejected';
+  reviewedBy: string;
+  webhookPayloadJson?: string;
+}) {
+  const nowIso = new Date().toISOString();
+  return withPgOrFallback(
+    async () => {
+      const targetRows = params.id
+        ? await db.select().from(kycSubmissions).where(eq(kycSubmissions.id, params.id)).limit(1)
+        : params.applicantId
+          ? await db
+              .select()
+              .from(kycSubmissions)
+              .where(eq(kycSubmissions.applicantId, params.applicantId))
+              .limit(1)
+          : [];
+      if (targetRows.length === 0) return null;
+      const target = targetRows[0];
+
+      const [updated] = await db
+        .update(kycSubmissions)
+        .set({
+          status: params.status,
+          reviewedBy: params.reviewedBy,
+          ...(params.webhookPayloadJson ? { webhookPayloadJson: params.webhookPayloadJson } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(kycSubmissions.id, target.id))
+        .returning();
+
+      const nextUserStatus =
+        params.status === 'verified'
+          ? 'verified'
+          : params.status === 'rejected'
+            ? 'rejected'
+            : 'pending';
+      await db
+        .update(users)
+        .set({ kycStatus: nextUserStatus })
+        .where(eq(users.uid, target.userUid));
+
+      return {
+        ...updated,
+        createdAt: toIso(updated.createdAt),
+        updatedAt: toIso(updated.updatedAt),
+      };
+    },
+    (store) => {
+      const target = store.kycSubmissions.find((k) =>
+        params.id ? k.id === params.id : k.applicantId === params.applicantId
+      );
+      if (!target) return null;
+      target.status = params.status;
+      target.reviewedBy = params.reviewedBy;
+      target.updatedAt = nowIso;
+      if (params.webhookPayloadJson) {
+        target.webhookPayloadJson = params.webhookPayloadJson;
+      }
+      const u = store.users.find((x) => x.uid === target.userUid);
+      if (u) {
+        u.kycStatus =
+          params.status === 'verified'
+            ? 'verified'
+            : params.status === 'rejected'
+              ? 'rejected'
+              : 'pending';
+      }
+      saveFallbackStore(store);
+      return target;
+    }
+  );
+}
+

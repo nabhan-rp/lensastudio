@@ -5,18 +5,33 @@ import {
   StrictSqlUnavailableError,
   appendAuditLog,
   confirmPaymentAndNotify,
+  createBlogComment,
+  createBlogPost,
   createBookingWithPayment,
   createCustomerReview,
+  createKycSubmission,
   createPackageItem,
   createPortfolioEntry,
+  createTenantDomain,
+  deleteBlogComment,
+  deleteTenantDomain,
   getActiveEnvironmentPolicy,
+  getBlogPostById,
   getBootstrapData,
+  getTenantDomainById,
   getUserByUid,
+  listKycSubmissions,
+  listTenantDomains,
   listUsers,
   logNotification,
+  moderateBlogComment,
+  resolveTenantByDomain,
   restoreFullSnapshot,
+  saveTenantDomainDiagnostics,
   updateAppEnvironmentMode,
+  updateBlogPostStatus,
   updateBookingStatusAndDelivery,
+  updateKycSubmissionStatus,
   updatePlatformSettings,
   updateUserRole,
   updateUserTwoFactor,
@@ -28,7 +43,38 @@ import {
   isAppEnvLocked,
   resolveEnvironmentPolicy,
 } from '../lib/env-policy.ts';
-import type { AppEnvironmentMode } from '../types/platform.ts';
+import type {
+  AppEnvironmentMode,
+  BlogCommentPolicy,
+  KycProviderId,
+  StaffDepartment,
+  UserRole,
+} from '../types/platform.ts';
+import {
+  ALL_STAFF_DEPARTMENTS,
+  ALL_USER_ROLES,
+  RbacCapabilities,
+  getRoleCapabilities,
+} from '../lib/rbac.ts';
+import {
+  generateCaddyfileConfig,
+  generateNginxVirtualHostConfig,
+  getExpectedAAAARecord,
+  getExpectedARecord,
+  getExpectedCnameTarget,
+  normalizeCustomDomain,
+  runFullDomainDiagnostics,
+  validateCustomDomainHostname,
+} from '../lib/domain-checker.ts';
+import {
+  dispatchExternalKycVerification,
+  listKycProvidersWithStatus,
+  maskIdNumber,
+  parseBlogGovernanceConfig,
+  parseKycGovernanceConfig,
+  resolveEffectiveBlogCommentPolicy,
+  resolveEffectiveKycProvider,
+} from '../lib/kyc-adapters.ts';
 import {
   deleteDriveAppFile,
   fetchDriveBackupSnapshotJson,
@@ -58,17 +104,43 @@ function resolveHttpErrorStatus(error: any, defaultStatus = 500): number {
   return defaultStatus;
 }
 
+async function getActorWithCapabilities(req: AuthRequest) {
+  const dbUser = await getUserByUid(req.user!.uid);
+  const role = (dbUser?.role || 'customer') as UserRole;
+  const department = (dbUser?.staffDepartment || '') as StaffDepartment;
+  return {
+    dbUser,
+    role,
+    department,
+    caps: getRoleCapabilities(role, department),
+  };
+}
+
 async function assertAdminIfStrict(req: AuthRequest): Promise<void> {
   const policy = await getActiveEnvironmentPolicy();
   if (!policy.enforceStrictAdminRbac) return;
-  const dbUser = await getUserByUid(req.user!.uid);
-  if (!dbUser || dbUser.role !== 'admin') {
+  const { role } = await getActorWithCapabilities(req);
+  if (role !== 'super_admin' && role !== 'admin') {
     const err: any = new Error(
-      `Strict RBAC enforced in ${policy.mode} mode: Administrator role is required.`
+      `Strict RBAC enforced in ${policy.mode} mode: Super Admin or Business Admin role is required.`
     );
     err.status = 403;
     throw err;
   }
+}
+
+async function assertCapability(
+  req: AuthRequest,
+  check: (caps: RbacCapabilities, role: UserRole, department: StaffDepartment) => boolean,
+  deniedMessage: string
+) {
+  const actor = await getActorWithCapabilities(req);
+  if (!check(actor.caps, actor.role, actor.department)) {
+    const err: any = new Error(deniedMessage);
+    err.status = 403;
+    throw err;
+  }
+  return actor;
 }
 
 apiRouter.get('/health', async (_req, res) => {
@@ -161,9 +233,11 @@ apiRouter.patch('/environment', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-apiRouter.get('/bootstrap', optionalAuth, async (_req, res) => {
+apiRouter.get('/bootstrap', optionalAuth, async (req, res) => {
   try {
-    const data = await getBootstrapData();
+    const requestedHost = String(req.get('x-forwarded-host') || req.get('host') || '');
+    const previewDomainQuery = String(req.query.tenant_domain || '');
+    const data = await getBootstrapData({ requestedHost, previewDomainQuery });
     res.json(data);
   } catch (error: any) {
     console.error('Bootstrap fetch failed:', error);
@@ -263,7 +337,11 @@ apiRouter.post('/auth/2fa/disable', requireAuth, async (req: AuthRequest, res) =
 
 apiRouter.get('/users', requireAuth, async (req: AuthRequest, res) => {
   try {
-    await assertAdminIfStrict(req);
+    await assertCapability(
+      req,
+      (caps) => caps.canManageUsers,
+      'Insufficient RBAC role permission to view user directory.'
+    );
     const rows = await listUsers();
     res.json({ users: rows });
   } catch (error: any) {
@@ -275,23 +353,52 @@ apiRouter.get('/users', requireAuth, async (req: AuthRequest, res) => {
 
 apiRouter.patch('/users/:uid/role', requireAuth, async (req: AuthRequest, res) => {
   try {
-    await assertAdminIfStrict(req);
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canManageUsers,
+      'Insufficient RBAC permission to manage user roles.'
+    );
     const targetUid = String(req.params.uid);
-    const role = req.body?.role as 'admin' | 'photographer' | 'customer';
-    if (!['admin', 'photographer', 'customer'].includes(role)) {
-      return res.status(400).json({ error: 'Invalid role' });
+    const role = req.body?.role as UserRole;
+    if (!ALL_USER_ROLES.includes(role)) {
+      return res.status(400).json({ error: `Invalid role. Allowed: ${ALL_USER_ROLES.join(', ')}` });
     }
-    const updated = await updateUserRole(targetUid, role);
+    if (role === 'super_admin' && actor.role !== 'super_admin') {
+      return res.status(403).json({
+        error: 'Only an existing Super Admin (Server Owner) can promote accounts to super_admin.',
+      });
+    }
+
+    const staffDepartment =
+      typeof req.body?.staffDepartment === 'string'
+        ? (req.body.staffDepartment as StaffDepartment)
+        : undefined;
+    if (staffDepartment && !ALL_STAFF_DEPARTMENTS.includes(staffDepartment)) {
+      return res.status(400).json({ error: 'Invalid staff department tag.' });
+    }
+
+    const assignedMerchantId =
+      req.body?.assignedMerchantId === null
+        ? null
+        : req.body?.assignedMerchantId !== undefined
+          ? Number(req.body.assignedMerchantId)
+          : undefined;
+
+    const updated = await updateUserRole(targetUid, role, staffDepartment, assignedMerchantId);
     if (!updated) return res.status(404).json({ error: 'User not found' });
 
     await appendAuditLog({
       actorUid: req.user!.uid,
-      actorEmail: req.user!.email || 'admin',
-      actorRole: 'admin',
-      action: 'USER_ROLE_UPDATED',
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'USER_RBAC_UPDATED',
       resourceType: 'user',
       resourceId: targetUid,
-      metadata: { newRole: role },
+      metadata: {
+        newRole: role,
+        staffDepartment: staffDepartment ?? updated.staffDepartment,
+        assignedMerchantId: assignedMerchantId ?? updated.assignedMerchantId,
+      },
       ipAddress: req.ip,
     });
     res.json({ user: updated });
@@ -1012,5 +1119,716 @@ apiRouter.delete('/drive/cdn/files/:fileId', requireAuth, async (req: AuthReques
     res.json(result);
   } catch (error: any) {
     res.status(500).json({ error: error?.message || 'Failed to delete CDN file' });
+  }
+});
+
+// ==================== MULTI-TENANT CUSTOM DOMAINS & DIAGNOSTICS ====================
+
+apiRouter.get('/domains', optionalAuth, async (_req, res) => {
+  try {
+    const result = await listTenantDomains();
+    res.json({
+      domains: result.domains,
+      errorLogs: result.errorLogs,
+      expectedCnameTarget: getExpectedCnameTarget(),
+      expectedARecord: getExpectedARecord(),
+      expectedAAAARecord: getExpectedAAAARecord(),
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to load custom domains',
+    });
+  }
+});
+
+// Caddy v2 On-Demand TLS `ask` endpoint: returns 200 only for registered tenant domains
+apiRouter.get('/domains/resolve', async (req, res) => {
+  try {
+    const domainQuery = normalizeCustomDomain(String(req.query.domain || ''));
+    if (!domainQuery) return res.status(400).json({ error: 'domain query param required' });
+    const found = await resolveTenantByDomain(domainQuery);
+    if (!found) {
+      return res.status(404).json({ allowed: false, domain: domainQuery });
+    }
+    res.json({
+      allowed: true,
+      domain: found.domain,
+      merchantId: found.merchantId,
+      dnsStatus: found.dnsStatus,
+      sslStatus: found.sslStatus,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Domain resolution lookup failed',
+    });
+  }
+});
+
+apiRouter.post('/domains', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canManageCustomDomains,
+      'Custom domain management requires Super Admin, Business Admin, Merchant, or Tech Support Staff.'
+    );
+    const normalized = normalizeCustomDomain(String(req.body?.domain || ''));
+    const validation = validateCustomDomainHostname(normalized);
+    if (!validation.valid) {
+      return res.status(400).json({ error: validation.reason });
+    }
+
+    const merchantId = Number(req.body?.merchantId || 1);
+    const verificationMethod =
+      req.body?.verificationMethod === 'a_record_txt' ? 'a_record_txt' : 'cname_txt';
+    const expectedTarget =
+      verificationMethod === 'cname_txt' ? getExpectedCnameTarget() : getExpectedARecord();
+
+    const created = await createTenantDomain({
+      merchantId,
+      domain: normalized,
+      verificationMethod,
+      expectedTarget,
+      isPrimary: Boolean(req.body?.isPrimary),
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'CUSTOM_DOMAIN_ADDED',
+      resourceType: 'tenant_domain',
+      resourceId: created.domain,
+      metadata: { merchantId, verificationMethod, expectedTarget },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ domain: created });
+  } catch (error: any) {
+    const status = error?.message?.includes('already registered') ? 409 : resolveHttpErrorStatus(error);
+    res.status(status).json({ error: error?.message || 'Failed to add custom domain' });
+  }
+});
+
+apiRouter.post('/domains/:id/verify', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canManageCustomDomains,
+      'DNS/SSL diagnostics require Admin, Merchant, or Tech Support Staff permission.'
+    );
+    const domainId = Number(req.params.id);
+    const domainRecord = await getTenantDomainById(domainId);
+    if (!domainRecord) return res.status(404).json({ error: 'Custom domain not found' });
+
+    const diagnostics = await runFullDomainDiagnostics(domainRecord as any);
+    const saved = await saveTenantDomainDiagnostics(domainId, domainRecord.domain, {
+      dnsStatus: diagnostics.dnsStatus,
+      sslStatus: diagnostics.sslStatus,
+      sslIssuer: diagnostics.sslIssuer,
+      sslExpiresAt: diagnostics.sslExpiresAt,
+      propagationJson: JSON.stringify(diagnostics.snapshot),
+      errors: diagnostics.errors,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'CUSTOM_DOMAIN_VERIFIED',
+      resourceType: 'tenant_domain',
+      resourceId: domainRecord.domain,
+      metadata: {
+        dnsStatus: diagnostics.dnsStatus,
+        sslStatus: diagnostics.sslStatus,
+        errorCount: diagnostics.errors.length,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      domain: saved.domain,
+      snapshot: diagnostics.snapshot,
+      newErrors: saved.newErrors,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'DNS/SSL verification run failed',
+    });
+  }
+});
+
+apiRouter.get('/domains/:id/proxy-config', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertCapability(
+      req,
+      (caps) => caps.canExportProxyConfig || caps.canManageCustomDomains,
+      'Proxy configuration export requires Admin, Merchant, or Tech Support role.'
+    );
+    const domainId = Number(req.params.id);
+    const domainRecord = await getTenantDomainById(domainId);
+    if (!domainRecord) return res.status(404).json({ error: 'Custom domain not found' });
+
+    const upstreamHost = String(req.query.upstream || '127.0.0.1:3000');
+    res.json({
+      domain: domainRecord.domain,
+      nginxConfig: generateNginxVirtualHostConfig(domainRecord as any, upstreamHost),
+      caddyConfig: generateCaddyfileConfig(domainRecord as any, upstreamHost),
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to generate proxy configuration',
+    });
+  }
+});
+
+apiRouter.delete('/domains/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canManageCustomDomains,
+      'Custom domain deletion requires Admin, Merchant, or Tech Support role.'
+    );
+    const domainId = Number(req.params.id);
+    const existing = await getTenantDomainById(domainId);
+    if (!existing) return res.status(404).json({ error: 'Custom domain not found' });
+
+    const result = await deleteTenantDomain(domainId);
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'CUSTOM_DOMAIN_DELETED',
+      resourceType: 'tenant_domain',
+      resourceId: existing.domain,
+      ipAddress: req.ip,
+    });
+    res.json(result);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to delete custom domain',
+    });
+  }
+});
+
+// ==================== BLOG, NEWS & CONFIGURABLE PUBLIC COMMENTS ====================
+
+apiRouter.post('/blog/posts', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canPublishBlog,
+      'Publishing Blog & News articles requires Super Admin, Admin, Merchant, Photographer, or Marketing/Operations Staff.'
+    );
+    const body = req.body || {};
+    const title = String(body.title || '').trim();
+    const content = String(body.content || '').trim();
+    if (!title || !content) {
+      return res.status(400).json({ error: 'Article title and content are required.' });
+    }
+
+    const post = await createBlogPost({
+      merchantId: body.merchantId ? Number(body.merchantId) : null,
+      title,
+      excerpt: String(body.excerpt || content.slice(0, 160)),
+      content,
+      coverUrl: String(
+        body.coverUrl || '/src/assets/images/blog_lighting_editorial_1795162239941.jpg'
+      ),
+      category: String(body.category || 'Studio News'),
+      authorUid: req.user!.uid,
+      authorName: actor.dbUser?.fullName || req.user!.name || req.user!.email || 'Editorial Team',
+      authorRole: actor.role,
+      status: body.status === 'draft' ? 'draft' : 'published',
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'BLOG_POST_CREATED',
+      resourceType: 'blog_post',
+      resourceId: post.slug,
+      metadata: { category: post.category, status: post.status },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ post });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to publish article',
+    });
+  }
+});
+
+apiRouter.patch('/blog/posts/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertCapability(
+      req,
+      (caps) => caps.canPublishBlog,
+      'Insufficient role to update Blog post status.'
+    );
+    const postId = Number(req.params.id);
+    const status = req.body?.status === 'draft' ? 'draft' : 'published';
+    const updated = await updateBlogPostStatus(postId, status);
+    if (!updated) return res.status(404).json({ error: 'Article not found' });
+    res.json({ post: updated });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to update article',
+    });
+  }
+});
+
+apiRouter.post('/blog/posts/:id/comments', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    const postId = Number(req.params.id);
+    const post = await getBlogPostById(postId);
+    if (!post) return res.status(404).json({ error: 'Blog post not found' });
+
+    const bootstrap = await getBootstrapData();
+    const policy = resolveEffectiveBlogCommentPolicy(
+      bootstrap.platformSettings,
+      post.merchantId
+    );
+
+    if (policy === 'sso_required' && !req.user) {
+      return res.status(401).json({
+        error: 'Google SSO Sign-In is required by this studio before submitting public comments.',
+        policyApplied: policy,
+      });
+    }
+
+    const content = String(req.body?.content || '').trim();
+    if (!content) {
+      return res.status(400).json({ error: 'Comment text cannot be empty.' });
+    }
+
+    const actorUser = req.user ? await getUserByUid(req.user.uid) : null;
+    const authorName =
+      actorUser?.fullName ||
+      req.user?.name ||
+      String(req.body?.authorName || '').trim() ||
+      'Public Reader';
+    const authorEmail = actorUser?.email || req.user?.email || String(req.body?.authorEmail || '');
+    const authorRole = actorUser?.role || 'public';
+
+    const status = policy === 'approval_required' ? 'pending' : 'approved';
+    const comment = await createBlogComment({
+      postId,
+      authorUid: req.user?.uid || `guest-${Date.now()}`,
+      authorName,
+      authorEmail,
+      authorRole,
+      content,
+      status,
+    });
+
+    res.status(201).json({ comment, policyApplied: policy });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to post comment',
+    });
+  }
+});
+
+apiRouter.patch('/blog/comments/:id/moderate', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canModerateComments,
+      'Moderation requires Admin, Merchant, or Moderator/Marketing Staff role.'
+    );
+    const commentId = Number(req.params.id);
+    const status = req.body?.status === 'rejected' ? 'rejected' : 'approved';
+    const updated = await moderateBlogComment(
+      commentId,
+      status,
+      req.user!.email || actor.role
+    );
+    if (!updated) return res.status(404).json({ error: 'Comment not found' });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'BLOG_COMMENT_MODERATED',
+      resourceType: 'blog_comment',
+      resourceId: String(commentId),
+      metadata: { status },
+      ipAddress: req.ip,
+    });
+
+    res.json({ comment: updated });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Comment moderation failed',
+    });
+  }
+});
+
+apiRouter.delete('/blog/comments/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canModerateComments,
+      'Deleting comments requires Admin, Merchant, or Moderator/Marketing Staff role.'
+    );
+    const commentId = Number(req.params.id);
+    const deleted = await deleteBlogComment(commentId);
+    if (!deleted) return res.status(404).json({ error: 'Comment not found' });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'BLOG_COMMENT_DELETED',
+      resourceType: 'blog_comment',
+      resourceId: String(commentId),
+      ipAddress: req.ip,
+    });
+    res.json(deleted);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to delete comment',
+    });
+  }
+});
+
+apiRouter.patch('/governance/blog', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canManageBusinessSettings,
+      'Updating blog comment governance requires Super Admin or Business Admin.'
+    );
+    const bootstrap = await getBootstrapData();
+    const current = parseBlogGovernanceConfig(bootstrap.platformSettings);
+    const validPolicies: BlogCommentPolicy[] = [
+      'instant_publish',
+      'approval_required',
+      'sso_required',
+    ];
+
+    const next = { ...current, tenantOverrides: { ...current.tenantOverrides } };
+
+    if (req.body?.defaultCommentPolicy !== undefined) {
+      if (actor.role !== 'super_admin' && actor.role !== 'admin') {
+        return res.status(403).json({ error: 'Only Super Admin or Admin can update global default policy.' });
+      }
+      const p = String(req.body.defaultCommentPolicy) as BlogCommentPolicy;
+      if (!validPolicies.includes(p)) {
+        return res.status(400).json({ error: 'Invalid defaultCommentPolicy value.' });
+      }
+      next.defaultCommentPolicy = p;
+    }
+
+    if (typeof req.body?.allowGuestRead === 'boolean') {
+      next.allowGuestRead = req.body.allowGuestRead;
+    }
+
+    if (req.body?.merchantId && req.body?.tenantPolicy) {
+      const tp = String(req.body.tenantPolicy);
+      const midKey = String(req.body.merchantId);
+      if (tp === 'inherit_default') {
+        delete next.tenantOverrides[midKey];
+      } else if (validPolicies.includes(tp as BlogCommentPolicy)) {
+        next.tenantOverrides[midKey] = tp as BlogCommentPolicy;
+      } else {
+        return res.status(400).json({ error: 'Invalid tenant comment policy.' });
+      }
+    }
+
+    await updatePlatformSettings({
+      blogConfigJson: JSON.stringify(next),
+      updatedBy: req.user!.email || req.user!.uid,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'BLOG_GOVERNANCE_UPDATED',
+      resourceType: 'governance',
+      resourceId: 'blog_comments',
+      metadata: next as unknown as Record<string, unknown>,
+      ipAddress: req.ip,
+    });
+
+    res.json({ blogConfig: next });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to save blog governance config',
+    });
+  }
+});
+
+// ==================== EXTERNAL KYC PLATFORM ADAPTERS & WEBHOOKS ====================
+
+apiRouter.get('/kyc/providers', optionalAuth, async (_req, res) => {
+  try {
+    const bootstrap = await getBootstrapData();
+    const governance = parseKycGovernanceConfig(bootstrap.platformSettings);
+    res.json({
+      providers: listKycProvidersWithStatus(),
+      governance,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to read KYC provider descriptors',
+    });
+  }
+});
+
+apiRouter.get('/kyc/submissions', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await getActorWithCapabilities(req);
+    const all = await listKycSubmissions();
+    const visible = actor.caps.canReviewKyc
+      ? all
+      : all.filter((s) => s.userUid === req.user!.uid);
+    res.json({ submissions: visible });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to load KYC submissions',
+    });
+  }
+});
+
+apiRouter.post('/kyc/submit', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canSubmitKyc,
+      'Please sign in with an account to submit e-KYC verification.'
+    );
+    const body = req.body || {};
+    const idNumber = String(body.idNumber || '').trim();
+    const fullName = String(body.fullName || actor.dbUser?.fullName || '').trim();
+    if (!idNumber || !fullName) {
+      return res.status(400).json({ error: 'Full legal name and ID/NIK number are required.' });
+    }
+
+    const bootstrap = await getBootstrapData();
+    const merchantId = body.merchantId ? Number(body.merchantId) : null;
+    const validProviders: KycProviderId[] = [
+      'verihubs',
+      'vida',
+      'sumsub',
+      'stripe_identity',
+      'persona',
+    ];
+    const provider: KycProviderId = validProviders.includes(body.provider)
+      ? body.provider
+      : resolveEffectiveKycProvider(bootstrap.platformSettings, merchantId);
+
+    const documentType = ['ktp', 'passport', 'sim', 'npwp'].includes(body.documentType)
+      ? body.documentType
+      : 'ktp';
+
+    const dispatchResult = await dispatchExternalKycVerification({
+      provider,
+      userUid: req.user!.uid,
+      fullName,
+      idNumber,
+      documentType,
+      dateOfBirth: body.dateOfBirth ? String(body.dateOfBirth) : undefined,
+      selfieReference: body.selfieReference ? String(body.selfieReference) : undefined,
+    });
+
+    const submission = await createKycSubmission({
+      userUid: req.user!.uid,
+      merchantId,
+      provider,
+      applicantId: dispatchResult.applicantId,
+      documentType,
+      maskedIdNumber: maskIdNumber(idNumber),
+      fullName,
+      submissionMode: dispatchResult.submissionMode,
+      status: dispatchResult.status,
+      riskScore: dispatchResult.riskScore,
+      checksSummaryJson: JSON.stringify(dispatchResult.checksSummary),
+      webhookPayloadJson: JSON.stringify(dispatchResult.rawResponsePreview),
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'KYC_VERIFICATION_SUBMITTED',
+      resourceType: 'kyc_submission',
+      resourceId: submission.applicantId,
+      metadata: {
+        provider,
+        documentType,
+        submissionMode: dispatchResult.submissionMode,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ submission });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'KYC submission failed',
+    });
+  }
+});
+
+apiRouter.patch('/kyc/:id/review', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canReviewKyc,
+      'Manual KYC approval/rejection requires Super Admin or Business Admin role.'
+    );
+    const kycId = Number(req.params.id);
+    const status = req.body?.status === 'rejected' ? 'rejected' : 'verified';
+    const updated = await updateKycSubmissionStatus({
+      id: kycId,
+      status,
+      reviewedBy: req.user!.email || actor.role,
+    });
+    if (!updated) return res.status(404).json({ error: 'KYC submission not found' });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: `KYC_${status.toUpperCase()}`,
+      resourceType: 'kyc_submission',
+      resourceId: updated.applicantId,
+      metadata: { provider: updated.provider, userUid: updated.userUid },
+      ipAddress: req.ip,
+    });
+
+    res.json({ submission: updated });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to review KYC submission',
+    });
+  }
+});
+
+apiRouter.post('/webhooks/kyc/:provider', async (req, res) => {
+  try {
+    const configuredSecret = process.env.KYC_WEBHOOK_SECRET;
+    if (configuredSecret) {
+      const incoming = String(req.headers['x-kyc-webhook-secret'] || '');
+      if (incoming !== configuredSecret) {
+        return res.status(401).json({ error: 'Invalid KYC webhook secret' });
+      }
+    }
+
+    const provider = String(req.params.provider) as KycProviderId;
+    const applicantId = String(
+      req.body?.applicantId || req.body?.applicant_id || req.body?.reference_id || ''
+    ).trim();
+    if (!applicantId) {
+      return res.status(400).json({ error: 'applicantId or reference_id required in webhook payload' });
+    }
+
+    const rawStatus = String(req.body?.status || 'verified').toLowerCase();
+    const mappedStatus: 'pending' | 'in_review' | 'verified' | 'rejected' =
+      rawStatus === 'rejected' || rawStatus === 'failed'
+        ? 'rejected'
+        : rawStatus === 'pending'
+          ? 'pending'
+          : rawStatus === 'in_review'
+            ? 'in_review'
+            : 'verified';
+
+    const updated = await updateKycSubmissionStatus({
+      applicantId,
+      status: mappedStatus,
+      reviewedBy: `webhook:${provider}`,
+      webhookPayloadJson: JSON.stringify(req.body || {}),
+    });
+
+    if (!updated) {
+      return res.status(404).json({ error: `KYC applicant "${applicantId}" not found` });
+    }
+
+    await appendAuditLog({
+      actorUid: 'kyc-webhook',
+      actorEmail: `${provider}@webhooks.lensastudio.id`,
+      actorRole: 'system',
+      action: 'KYC_WEBHOOK_PROCESSED',
+      resourceType: 'kyc_submission',
+      resourceId: applicantId,
+      metadata: { provider, status: mappedStatus },
+      ipAddress: req.ip,
+    });
+
+    res.json({ received: true, submission: updated });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'KYC webhook processing error',
+    });
+  }
+});
+
+apiRouter.patch('/governance/kyc', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canManageBusinessSettings,
+      'Updating KYC provider governance requires Super Admin or Business Admin.'
+    );
+    const bootstrap = await getBootstrapData();
+    const current = parseKycGovernanceConfig(bootstrap.platformSettings);
+    const validProviders: KycProviderId[] = [
+      'verihubs',
+      'vida',
+      'sumsub',
+      'stripe_identity',
+      'persona',
+    ];
+
+    const next = { ...current, tenantOverrides: { ...current.tenantOverrides } };
+
+    if (req.body?.defaultProvider !== undefined) {
+      const p = String(req.body.defaultProvider) as KycProviderId;
+      if (!validProviders.includes(p)) {
+        return res.status(400).json({ error: 'Invalid defaultProvider.' });
+      }
+      next.defaultProvider = p;
+    }
+
+    if (typeof req.body?.requireMerchantKyc === 'boolean') {
+      next.requireMerchantKyc = req.body.requireMerchantKyc;
+    }
+
+    if (req.body?.merchantId && req.body?.tenantProvider) {
+      const tp = String(req.body.tenantProvider);
+      const midKey = String(req.body.merchantId);
+      if (tp === 'inherit_default') {
+        delete next.tenantOverrides[midKey];
+      } else if (validProviders.includes(tp as KycProviderId)) {
+        next.tenantOverrides[midKey] = tp as KycProviderId;
+      } else {
+        return res.status(400).json({ error: 'Invalid tenantProvider override.' });
+      }
+    }
+
+    await updatePlatformSettings({
+      kycConfigJson: JSON.stringify(next),
+      updatedBy: req.user!.email || req.user!.uid,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'KYC_GOVERNANCE_UPDATED',
+      resourceType: 'governance',
+      resourceId: 'kyc_providers',
+      metadata: next as unknown as Record<string, unknown>,
+      ipAddress: req.ip,
+    });
+
+    res.json({ kycConfig: next });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to update KYC governance config',
+    });
   }
 });

@@ -5,7 +5,9 @@ import {
   AppLanguage,
   AuditLog,
   Booking,
+  DomainErrorLog,
   EnvironmentPolicy,
+  KycSubmission,
   Merchant,
   NotificationLog,
   PackageItem,
@@ -13,9 +15,9 @@ import {
   PlatformSettings,
   Review,
   TenancyMode,
+  TenantDomain,
   ThemeMode,
   UserProfile,
-  UserRole,
 } from '../types/platform.ts';
 import { formatCurrency, TRANSLATIONS } from '../i18n/translations.ts';
 import { AnalyticsCharts } from './AnalyticsCharts.tsx';
@@ -27,10 +29,12 @@ import {
   sendBookingGmailReceipt,
 } from '../lib/workspace-client.ts';
 import { THEME_PRESETS } from '../lib/theme-engine.ts';
+import { formatRoleBadge } from '../lib/rbac.ts';
 import { DriveBackupAndCdnPanel } from './DriveBackupAndCdnPanel.tsx';
+import { CustomDomainPanel } from './CustomDomainPanel.tsx';
+import { KycAndRbacPanel } from './KycAndRbacPanel.tsx';
 import {
   AlertTriangle,
-  Calendar,
   CheckSquare,
   Database,
   Download,
@@ -41,7 +45,6 @@ import {
   MessageCircle,
   Palette,
   Printer,
-  Shield,
   Sliders,
   Star,
 } from 'lucide-react';
@@ -59,6 +62,10 @@ interface DashboardWorkspaceProps {
   platformSettings: PlatformSettings;
   auditLogs: AuditLog[];
   environmentPolicy?: EnvironmentPolicy;
+  tenantDomains?: TenantDomain[];
+  domainErrorLogs?: DomainErrorLog[];
+  kycSubmissions?: KycSubmission[];
+  onPreviewTenantDomain?: (domain: string) => void;
   onRefreshData: () => Promise<void>;
   onThemeUpdated: (mode: ThemeMode, xml: string, css: string) => void;
   onTenancyUpdated: (mode: TenancyMode, primaryMerchantId: number) => void;
@@ -83,14 +90,29 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   platformSettings,
   auditLogs,
   environmentPolicy,
+  tenantDomains = [],
+  domainErrorLogs = [],
+  kycSubmissions = [],
+  onPreviewTenantDomain,
   onRefreshData,
   onThemeUpdated,
   onTenancyUpdated,
 }) => {
   const t = TRANSLATIONS[language].dashboard;
-  const [activeRoleTab, setActiveRoleTab] = React.useState<UserRole>(user?.role || 'admin');
+  const resolveDefaultWorkspaceTab = (): 'customer' | 'photographer' | 'admin' => {
+    if (!user) return 'admin';
+    if (user.role === 'super_admin' || user.role === 'admin') return 'admin';
+    if (user.role === 'staff' && user.staffDepartment === 'tech_support') return 'admin';
+    if (user.role === 'merchant' || user.role === 'photographer' || user.role === 'staff') {
+      return 'photographer';
+    }
+    return 'customer';
+  };
+  const [activeRoleTab, setActiveRoleTab] = React.useState<'customer' | 'photographer' | 'admin'>(
+    resolveDefaultWorkspaceTab
+  );
   const [adminSubTab, setAdminSubTab] = React.useState<
-    'overview' | 'reports' | 'infra' | 'theme' | 'audit'
+    'overview' | 'reports' | 'infra' | 'domains' | 'kyc_rbac' | 'theme' | 'audit'
   >('overview');
 
   const [selectedMerchantId, setSelectedMerchantId] = React.useState<number>(merchants[0]?.id || 1);
@@ -403,27 +425,6 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleRoleChange = async (targetUid: string, newRole: UserRole) => {
-    try {
-      const token = await requireSignedInToken();
-      const res = await fetch(`/api/users/${targetUid}/role`, {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ role: newRole }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Role update failed');
-      setUsersList((prev) => prev.map((u) => (u.uid === targetUid ? data.user : u)));
-      notifyOk(`Role updated to ${newRole}`);
-      await onRefreshData();
-    } catch (err: any) {
-      notifyErr(err.message);
-    }
-  };
-
   const executePendingWorkspace = async () => {
     if (!pendingWorkspaceAction) return;
     setExecutingWorkspace(true);
@@ -485,17 +486,16 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
           </h1>
           <p className="text-xs text-[var(--text-muted)] mt-1 font-mono-tabular">
             {platformSettings.tenancyMode === 'saas_multi' ? t.saasMulti : t.singleMerchant} ·{' '}
-            {user ? `${user.fullName} (${user.role})` : 'Preview Session'} ·{' '}
-            ENV:{(environmentPolicy?.mode || 'demo').toUpperCase()}
+            {formatRoleBadge(user, language)} · ENV:{(environmentPolicy?.mode || 'demo').toUpperCase()}
           </p>
         </div>
 
-        <div className="flex items-center gap-1 p-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-xs">
+        <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-xs">
           {(
             [
               { id: 'customer', label: t.roleCustomer },
-              { id: 'photographer', label: t.rolePhotographer },
-              { id: 'admin', label: t.roleAdmin },
+              { id: 'photographer', label: language === 'id' ? 'Merchant / Fotografer / Kru' : 'Merchant / Photographer / Crew' },
+              { id: 'admin', label: language === 'id' ? 'Super Admin & Owner' : 'Super Admin / Business Admin' },
             ] as const
           ).map((r) => (
             <button
@@ -932,9 +932,11 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
               [
                 { id: 'overview', label: 'Cross-Merchant Ledger & Analytics' },
                 { id: 'reports', label: 'Monthly Auto-Reports' },
-                { id: 'infra', label: 'DB, Storage, CDN & SMTP' },
-                { id: 'theme', label: 'Multi-Theme CSS & XML Studio' },
-                { id: 'audit', label: 'RBAC & Audit Logs' },
+                { id: 'infra', label: 'Env, DB, Storage & SMTP' },
+                { id: 'domains', label: `Custom Domains & SSL (${tenantDomains.length})` },
+                { id: 'kyc_rbac', label: 'e-KYC, Blog Policy & 7-Tier RBAC' },
+                { id: 'theme', label: 'Multi-Theme CSS & XML' },
+                { id: 'audit', label: 'Dispatch & Audit Logs' },
               ] as const
             ).map((tab) => (
               <button
@@ -1477,6 +1479,40 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
             </div>
           )}
 
+          {/* Admin: SaaS Multi-Tenant Custom Domains, DNS, SSL & Proxy Exporter */}
+          {adminSubTab === 'domains' && (
+            <CustomDomainPanel
+              language={language}
+              merchants={merchants}
+              domains={tenantDomains}
+              errorLogs={domainErrorLogs}
+              onPreviewTenantDomain={(domain) => {
+                if (onPreviewTenantDomain) onPreviewTenantDomain(domain);
+              }}
+              onRefreshData={onRefreshData}
+              onNotifyOk={notifyOk}
+              onNotifyErr={notifyErr}
+            />
+          )}
+
+          {/* Admin & Super Admin: External KYC Governance, Blog Policy & 7-Tier RBAC */}
+          {adminSubTab === 'kyc_rbac' && (
+            <KycAndRbacPanel
+              language={language}
+              user={user}
+              usersList={usersList}
+              merchants={merchants}
+              platformSettings={platformSettings}
+              kycSubmissions={kycSubmissions}
+              onRefreshData={onRefreshData}
+              onUserRoleUpdated={(updated) =>
+                setUsersList((prev) => prev.map((u) => (u.uid === updated.uid ? updated : u)))
+              }
+              onNotifyOk={notifyOk}
+              onNotifyErr={notifyErr}
+            />
+          )}
+
           {/* Admin: Multi-Theme CSS & XML Theme Studio */}
           {adminSubTab === 'theme' && (
             <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 space-y-6 text-xs">
@@ -1590,7 +1626,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
             </div>
           )}
 
-          {/* Admin: Tenancy Switcher, RBAC User Roles, Notifications & Audit Logs */}
+          {/* Admin: Tenancy Switcher, Notifications & Audit Logs */}
           {adminSubTab === 'audit' && (
             <div className="space-y-6 text-xs">
               <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 flex flex-wrap items-center justify-between gap-4">
@@ -1622,53 +1658,6 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                     ))}
                   </select>
                 </div>
-              </div>
-
-              {/* RBAC Users */}
-              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
-                <div className="px-5 py-4 border-b border-[var(--border-hairline)] flex items-center gap-2 font-display text-sm font-semibold">
-                  <Shield className="w-4 h-4 text-[var(--accent-primary)]" />
-                  <span>User Roles (RBAC) & 2FA Status</span>
-                </div>
-                {usersList.length === 0 ? (
-                  <div className="p-5 text-[var(--text-muted)]">
-                    Sign in with Google SSO as Admin to manage live registered user roles.
-                  </div>
-                ) : (
-                  <table className="w-full text-left">
-                    <thead className="bg-[var(--bg-subtle)] text-[var(--text-muted)] border-b border-[var(--border-hairline)]">
-                      <tr>
-                        <th className="px-4 py-3">User</th>
-                        <th className="px-4 py-3">2FA</th>
-                        <th className="px-4 py-3">Role</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[var(--border-hairline)]">
-                      {usersList.map((u) => (
-                        <tr key={u.uid}>
-                          <td className="px-4 py-3">
-                            <div className="font-medium">{u.fullName}</div>
-                            <div className="text-[var(--text-muted)]">{u.email}</div>
-                          </td>
-                          <td className="px-4 py-3 font-mono-tabular">
-                            {u.twoFactorEnabled ? 'Enabled' : 'Off'}
-                          </td>
-                          <td className="px-4 py-3">
-                            <select
-                              value={u.role}
-                              onChange={(e) => handleRoleChange(u.uid, e.target.value as UserRole)}
-                              className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1"
-                            >
-                              <option value="customer">customer</option>
-                              <option value="photographer">photographer</option>
-                              <option value="admin">admin</option>
-                            </select>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
               </div>
 
               {/* Notifications Dispatch Log & Audit Logs */}

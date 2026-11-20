@@ -83,6 +83,13 @@ export const TopBar: React.FC<TopBarProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => onNavigateSection('storefront', 'blog')}
+              className="hover:text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {t.nav.blog}
+            </button>
+            <button
+              type="button"
               onClick={() => onNavigateSection('dashboard')}
               className={`transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeSection === 'dashboard'
@@ -91,13 +98,6 @@ export const TopBar: React.FC<TopBarProps> = ({
               }`}
             >
               {t.nav.dashboard}
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigateSection('storefront', 'faq')}
-              className="hover:text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {t.nav.faq}
             </button>
           </nav>
 
@@ -152,6 +152,16 @@ export const TopBar: React.FC<TopBarProps> = ({
               className="text-left py-2 text-[var(--text-primary)]"
             >
               {t.nav.packages}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onNavigateSection('storefront', 'blog');
+              }}
+              className="text-left py-2 text-[var(--text-primary)]"
+            >
+              {t.nav.blog}
             </button>
             <button
               type="button"
@@ -304,8 +314,9 @@ export const TopBar: React.FC<TopBarProps> = ({
           <div className="flex items-center gap-3">
             {user ? (
               <div className="flex items-center gap-3">
-                <span className="text-[var(--text-muted)] whitespace-nowrap">
+                <span className="text-[var(--text-muted)] whitespace-nowrap font-mono-tabular">
                   {user.fullName || user.email} · {user.role}
+                  {user.role === 'staff' && user.staffDepartment ? `/${user.staffDepartment}` : ''}
                 </span>
                 <button
                   type="button"
