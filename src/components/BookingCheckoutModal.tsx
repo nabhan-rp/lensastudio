@@ -3,6 +3,7 @@ import {
   AppCurrency,
   AppLanguage,
   Booking,
+  EnvironmentPolicy,
   Merchant,
   PackageItem,
   Payment,
@@ -13,7 +14,7 @@ import {
 import { formatCurrency, TRANSLATIONS } from '../i18n/translations.ts';
 import { checkCalendarFreeBusy, createShootCalendarEvent } from '../lib/workspace-client.ts';
 import { getWorkspaceAccessToken } from '../lib/firebase.ts';
-import { Calendar, CheckCircle2, ExternalLink, MapPin, QrCode, Search, X } from 'lucide-react';
+import { Calendar, CheckCircle2, ExternalLink, MapPin, QrCode, RefreshCw, Search, X } from 'lucide-react';
 
 interface BookingCheckoutModalProps {
   isOpen: boolean;
@@ -28,6 +29,7 @@ interface BookingCheckoutModalProps {
   language: AppLanguage;
   currency: AppCurrency;
   user: UserProfile | null;
+  environmentPolicy?: EnvironmentPolicy;
   onRefreshData: () => Promise<void>;
 }
 
@@ -50,9 +52,11 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
   language,
   currency,
   user,
+  environmentPolicy,
   onRefreshData,
 }) => {
   const t = TRANSLATIONS[language].booking;
+  const allowSimulation = environmentPolicy?.allowPaymentSimulation !== false;
 
   const availableMerchants =
     tenancyMode === 'single_merchant'
@@ -115,6 +119,14 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
       if (!customerEmail) setCustomerEmail(user.email);
     }
   }, [user, customerName, customerEmail]);
+
+  React.useEffect(() => {
+    if (!createdOrder) return;
+    const latest = bookings.find((b) => b.id === createdOrder.booking.id);
+    if (latest && (latest.status === 'confirmed' || latest.status === 'completed')) {
+      setSettled(true);
+    }
+  }, [bookings, createdOrder]);
 
   if (!isOpen) return null;
 
@@ -291,7 +303,20 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
           </div>
         )}
 
-        {!createdOrder ? (
+        {!createdOrder && availableMerchants.length === 0 ? (
+          <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-6 text-xs text-[var(--text-muted)] space-y-2">
+            <p className="font-semibold text-[var(--text-primary)]">
+              {language === 'id'
+                ? 'Belum ada studio aktif pada mode lingkungan ini.'
+                : 'No live studio merchants configured in this environment yet.'}
+            </p>
+            <p>
+              {language === 'id'
+                ? 'Data demo seed disembunyikan pada mode Production. Tambahkan studio nyata melalui database SQL atau kembali ke mode Demo / Staging.'
+                : 'Demo seed studios are hidden in Production mode. Provision live studios in PostgreSQL or switch back to Demo / Staging mode.'}
+            </p>
+          </div>
+        ) : !createdOrder ? (
           <form onSubmit={handleSubmitBooking} className="space-y-5 text-sm">
             {/* Studio & Package */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -690,22 +715,58 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="flex items-center justify-end gap-3">
-                <button
-                  type="button"
-                  onClick={resetAndClose}
-                  className="px-4 py-2 rounded-lg border border-[var(--border-hairline)] text-xs cursor-pointer"
-                >
-                  {language === 'id' ? 'Bayar Nanti' : 'Pay Later'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmPayment}
-                  disabled={confirmingPay}
-                  className="px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer"
-                >
-                  {confirmingPay ? 'Verifying...' : t.confirmPayment}
-                </button>
+              <div className="space-y-3">
+                {!allowSimulation && (
+                  <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 text-xs text-[var(--text-muted)]">
+                    <span className="font-mono-tabular font-semibold text-[var(--text-primary)] uppercase">
+                      {environmentPolicy?.mode} · {environmentPolicy?.paymentGatewayMode} gateway
+                    </span>
+                    <span className="mx-1.5">—</span>
+                    {language === 'id'
+                      ? 'Simulasi bayar 1-klik dinonaktifkan. Sistem menunggu settlement webhook resmi dari gateway.'
+                      : 'One-click payment simulation is disabled in this environment. Waiting for verified gateway webhook settlement.'}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-3">
+                  <button
+                    type="button"
+                    onClick={resetAndClose}
+                    className="px-4 py-2 rounded-lg border border-[var(--border-hairline)] text-xs cursor-pointer"
+                  >
+                    {language === 'id' ? 'Bayar Nanti' : 'Pay Later'}
+                  </button>
+                  {allowSimulation ? (
+                    <button
+                      type="button"
+                      onClick={handleConfirmPayment}
+                      disabled={confirmingPay}
+                      className="px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer"
+                    >
+                      {confirmingPay ? 'Verifying...' : t.confirmPayment}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setConfirmingPay(true);
+                        await onRefreshData();
+                        setConfirmingPay(false);
+                      }}
+                      disabled={confirmingPay}
+                      className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${confirmingPay ? 'animate-spin' : ''}`} />
+                      <span>
+                        {confirmingPay
+                          ? 'Checking...'
+                          : language === 'id'
+                            ? 'Cek Status Pembayaran'
+                            : 'Check Payment Status'}
+                      </span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>

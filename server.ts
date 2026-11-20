@@ -11,7 +11,7 @@ const __dirname = path.dirname(__filename);
 
 export async function createServer() {
   const app = express();
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.use('/api', apiRouter);
 

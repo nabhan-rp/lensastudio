@@ -1,9 +1,11 @@
 import React from 'react';
 import {
   AppCurrency,
+  AppEnvironmentMode,
   AppLanguage,
   AuditLog,
   Booking,
+  EnvironmentPolicy,
   Merchant,
   NotificationLog,
   PackageItem,
@@ -25,18 +27,22 @@ import {
   sendBookingGmailReceipt,
 } from '../lib/workspace-client.ts';
 import { THEME_PRESETS } from '../lib/theme-engine.ts';
+import { DriveBackupAndCdnPanel } from './DriveBackupAndCdnPanel.tsx';
 import {
+  AlertTriangle,
   Calendar,
   CheckSquare,
   Database,
   Download,
   FolderPlus,
   HardDrive,
+  Lock,
   Mail,
   MessageCircle,
   Palette,
   Printer,
   Shield,
+  Sliders,
   Star,
 } from 'lucide-react';
 
@@ -52,6 +58,7 @@ interface DashboardWorkspaceProps {
   notificationsLog: NotificationLog[];
   platformSettings: PlatformSettings;
   auditLogs: AuditLog[];
+  environmentPolicy?: EnvironmentPolicy;
   onRefreshData: () => Promise<void>;
   onThemeUpdated: (mode: ThemeMode, xml: string, css: string) => void;
   onTenancyUpdated: (mode: TenancyMode, primaryMerchantId: number) => void;
@@ -75,6 +82,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   notificationsLog,
   platformSettings,
   auditLogs,
+  environmentPolicy,
   onRefreshData,
   onThemeUpdated,
   onTenancyUpdated,
@@ -88,6 +96,12 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   const [selectedMerchantId, setSelectedMerchantId] = React.useState<number>(merchants[0]?.id || 1);
   const [feedbackMsg, setFeedbackMsg] = React.useState('');
   const [errorMsg, setErrorMsg] = React.useState('');
+
+  React.useEffect(() => {
+    if (merchants.length > 0 && !merchants.some((m) => m.id === selectedMerchantId)) {
+      setSelectedMerchantId(merchants[0].id);
+    }
+  }, [merchants, selectedMerchantId]);
 
   // Pending confirmation dialog for Google Workspace mutations
   const [pendingWorkspaceAction, setPendingWorkspaceAction] =
@@ -142,6 +156,14 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
       return {};
     }
   });
+
+  React.useEffect(() => {
+    try {
+      setStorageJson(JSON.parse(platformSettings.storageConfigJson || '{}'));
+    } catch {
+      // keep current
+    }
+  }, [platformSettings.storageConfigJson]);
 
   // Theme CSS & XML Studio states
   const [themeXml, setThemeXml] = React.useState(platformSettings.activeThemeXml);
@@ -281,6 +303,28 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
     }
   };
 
+  const handlePublishPortfolioCdnUrl = async (title: string, cdnUrl: string) => {
+    const token = await requireSignedInToken();
+    const merchant = merchants.find((m) => m.id === selectedMerchantId);
+    const res = await fetch('/api/portfolio', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        merchantId: selectedMerchantId,
+        title,
+        category: 'Editorial',
+        imageUrl: cdnUrl,
+        aspectRatio: '4:3',
+        locationName: merchant?.city || 'Jakarta',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to publish portfolio entry');
+  };
+
   const handleSavePlatformSettings = async (payload: Record<string, any>, successLabel: string) => {
     try {
       const token = await requireSignedInToken();
@@ -394,7 +438,42 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
     }
   };
 
+  const handleSwitchEnvironmentMode = async (nextMode: AppEnvironmentMode) => {
+    const token = await requireSignedInToken();
+    const res = await fetch('/api/environment', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ mode: nextMode }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to switch environment mode');
+    notifyOk(`Runtime environment switched to ${String(data.policy?.mode || nextMode).toUpperCase()}.`);
+    await onRefreshData();
+  };
+
   const photographerBookings = bookings.filter((b) => b.merchantId === selectedMerchantId);
+
+  const envDescriptions: Record<AppEnvironmentMode, { title: string; summary: string }> = {
+    demo: {
+      title: 'Demo Showcase',
+      summary: 'Sandbox payment (1-click OK), JSON fallback allowed, demo seed data visible, permissive RBAC.',
+    },
+    development: {
+      title: 'Development',
+      summary: 'Sandbox payment (1-click OK), JSON fallback allowed, seed data visible, verbose debugging enabled.',
+    },
+    staging: {
+      title: 'Staging / Pre-Prod',
+      summary: 'Sandbox payment (webhook only, 1-click blocked), SQL fallback allowed, strict Admin RBAC enforced.',
+    },
+    production: {
+      title: 'Production Live',
+      summary: 'Live gateway (webhook only), strict PostgreSQL required (503 on outage), demo seeds hidden, strict RBAC.',
+    },
+  };
 
   return (
     <section className="mx-auto max-w-[1360px] px-6 py-10 space-y-8">
@@ -404,9 +483,10 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
           <h1 className="font-editorial text-3xl font-semibold text-[var(--text-primary)]">
             {t.title}
           </h1>
-          <p className="text-xs text-[var(--text-muted)] mt-1">
+          <p className="text-xs text-[var(--text-muted)] mt-1 font-mono-tabular">
             {platformSettings.tenancyMode === 'saas_multi' ? t.saasMulti : t.singleMerchant} ·{' '}
-            {user ? `${user.fullName} (${user.role})` : 'Preview Session'}
+            {user ? `${user.fullName} (${user.role})` : 'Preview Session'} ·{' '}
+            ENV:{(environmentPolicy?.mode || 'demo').toUpperCase()}
           </p>
         </div>
 
@@ -825,6 +905,21 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
               </form>
             </div>
           </div>
+
+          <DriveBackupAndCdnPanel
+            mode="photographer"
+            language={language}
+            storageConfigJson={platformSettings.storageConfigJson}
+            selectedMerchant={merchants.find((m) => m.id === selectedMerchantId)}
+            merchantBookings={photographerBookings}
+            onRefreshData={onRefreshData}
+            onNotifyOk={notifyOk}
+            onNotifyErr={notifyErr}
+            onAttachBookingCdnUrl={async (booking, cdnUrl) => {
+              await handleBookingLifecycle(booking, 'completed', cdnUrl);
+            }}
+            onPublishPortfolioCdnUrl={handlePublishPortfolioCdnUrl}
+          />
         </div>
       )}
 
@@ -990,6 +1085,129 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
           {/* Admin: DB Endpoints, Serverless, Storage, CDN, SMTP & WhatsApp */}
           {adminSubTab === 'infra' && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 text-xs">
+              {/* 4-Tier Environment Mode Runtime Controller */}
+              <div className="lg:col-span-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 space-y-5">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 font-display text-sm font-semibold text-[var(--text-primary)]">
+                      <Sliders className="w-4 h-4 text-[var(--accent-primary)]" />
+                      <span>Runtime Environment Mode (Demo / Dev / Staging / Production)</span>
+                    </div>
+                    <p className="text-[var(--text-muted)]">
+                      Controls payment sandbox simulation, strict SQL enforcement vs. JSON fallback, and seed showcase visibility.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3 font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                    <span>
+                      BOOT ENV: <strong className="text-[var(--text-primary)]">{(environmentPolicy?.bootEnv || 'demo').toUpperCase()}</strong>
+                    </span>
+                    <span>·</span>
+                    <span className="inline-flex items-center gap-1">
+                      {environmentPolicy?.envLocked && <Lock className="w-3 h-3 text-[var(--accent-primary)]" />}
+                      {environmentPolicy?.envLocked ? 'LOCK_APP_ENV=true' : 'RUNTIME SWITCHABLE'}
+                    </span>
+                  </div>
+                </div>
+
+                {environmentPolicy?.requireStrictSql && environmentPolicy?.dbDriverActive === 'json_fallback' && (
+                  <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5 text-amber-800 dark:text-amber-200">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <div className="font-semibold">
+                        Production Strict SQL Policy Active — PostgreSQL Unreachable
+                      </div>
+                      <p className="opacity-90">
+                        Business writes (bookings, payments, packages) return HTTP 503 StrictSqlUnavailableError while PostgreSQL is disconnected. Connect Cloud SQL / DATABASE_URL or switch back to Demo / Staging for sandbox testing.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  {(['demo', 'development', 'staging', 'production'] as AppEnvironmentMode[]).map((modeKey) => {
+                    const isActive = (environmentPolicy?.mode || 'demo') === modeKey;
+                    const meta = envDescriptions[modeKey];
+                    const disabled = Boolean(environmentPolicy?.envLocked);
+                    return (
+                      <button
+                        key={modeKey}
+                        type="button"
+                        disabled={disabled || isActive}
+                        onClick={() =>
+                          setPendingWorkspaceAction({
+                            title: `Switch Environment Mode to ${meta.title.toUpperCase()}`,
+                            description: `${meta.summary} Are you sure you want to update APP_ENV runtime policy to "${modeKey}"?`,
+                            run: async () => {
+                              await handleSwitchEnvironmentMode(modeKey);
+                            },
+                          })
+                        }
+                        className={`text-left rounded-lg border p-3.5 space-y-1.5 transition-colors ${
+                          isActive
+                            ? 'border-[var(--accent-primary)] bg-[var(--bg-subtle)]'
+                            : disabled
+                              ? 'border-[var(--border-hairline)] opacity-50 cursor-not-allowed'
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:border-[var(--text-primary)] cursor-pointer'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between font-mono-tabular">
+                          <span className="font-semibold text-[var(--text-primary)] uppercase">
+                            {modeKey}
+                          </span>
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            {isActive ? 'ACTIVE' : 'SELECT'}
+                          </span>
+                        </div>
+                        <div className="font-medium text-[var(--text-primary)]">{meta.title}</div>
+                        <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                          {meta.summary}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Live Policy Enforcement Matrix */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 border-t border-[var(--border-hairline)] pt-4 font-mono-tabular">
+                  <div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Payment Gateway</div>
+                    <div className="mt-0.5 font-semibold text-[var(--text-primary)] uppercase">
+                      {environmentPolicy?.paymentGatewayMode || 'sandbox'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--text-muted)]">1-Click Simulate</div>
+                    <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                      {environmentPolicy?.allowPaymentSimulation !== false ? 'ALLOWED' : 'BLOCKED (403)'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--text-muted)]">DB Fallback Policy</div>
+                    <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                      {environmentPolicy?.allowDbFallback !== false ? 'JSON FALLBACK OK' : 'STRICT SQL (503)'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Active DB Engine</div>
+                    <div className="mt-0.5 font-semibold text-[var(--text-primary)] uppercase">
+                      {environmentPolicy?.dbDriverActive || 'json_fallback'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Demo Seed Data</div>
+                    <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                      {environmentPolicy?.autoSeedDemoData !== false ? 'VISIBLE' : 'HIDDEN'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Admin RBAC Lock</div>
+                    <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                      {environmentPolicy?.enforceStrictAdminRbac ? 'STRICT ADMIN' : 'OPEN PREVIEW'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* Configurable DB & Serverless Endpoints */}
               <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 space-y-4">
                 <div className="flex items-center gap-2 font-display text-sm font-semibold">
@@ -1097,6 +1315,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                         }
                         className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
                       >
+                        <option value="google_drive_backup">Google Drive Backup (Private / Open)</option>
                         <option value="aws_s3">AWS S3 Glacier / Archive</option>
                         <option value="gcs">Google Cloud Storage</option>
                         <option value="azure_blob">Azure Blob Cold</option>
@@ -1242,6 +1461,18 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                 >
                   Save WhatsApp Gateway
                 </button>
+              </div>
+
+              {/* Separated Google Drive Backup (Private AppData vs Open My Drive) & Public Google Drive CDN */}
+              <div className="lg:col-span-2">
+                <DriveBackupAndCdnPanel
+                  mode="admin"
+                  language={language}
+                  storageConfigJson={platformSettings.storageConfigJson}
+                  onRefreshData={onRefreshData}
+                  onNotifyOk={notifyOk}
+                  onNotifyErr={notifyErr}
+                />
               </div>
             </div>
           )}

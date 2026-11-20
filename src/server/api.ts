@@ -2,22 +2,42 @@ import express from 'express';
 import QRCode from 'qrcode';
 import { AuthRequest, optionalAuth, requireAuth } from '../middleware/auth.ts';
 import {
+  StrictSqlUnavailableError,
   appendAuditLog,
   confirmPaymentAndNotify,
   createBookingWithPayment,
   createCustomerReview,
   createPackageItem,
   createPortfolioEntry,
+  getActiveEnvironmentPolicy,
   getBootstrapData,
   getUserByUid,
   listUsers,
   logNotification,
+  restoreFullSnapshot,
+  updateAppEnvironmentMode,
   updateBookingStatusAndDelivery,
   updatePlatformSettings,
   updateUserRole,
   updateUserTwoFactor,
   upsertUserSession,
 } from '../db/repository.ts';
+import {
+  VALID_ENV_MODES,
+  getBootAppEnv,
+  isAppEnvLocked,
+  resolveEnvironmentPolicy,
+} from '../lib/env-policy.ts';
+import type { AppEnvironmentMode } from '../types/platform.ts';
+import {
+  deleteDriveAppFile,
+  fetchDriveBackupSnapshotJson,
+  getDriveStorageConfig,
+  listDriveBackups,
+  listDriveCdnFiles,
+  runDriveBackupSnapshot,
+  uploadFileToDriveCdn,
+} from '../lib/google-drive-service.ts';
 import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from '../lib/totp.ts';
 import {
   ChatMode,
@@ -30,8 +50,115 @@ import {
 
 export const apiRouter = express.Router();
 
-apiRouter.get('/health', (_req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+function resolveHttpErrorStatus(error: any, defaultStatus = 500): number {
+  if (error instanceof StrictSqlUnavailableError || error?.status === 503) return 503;
+  if (typeof error?.status === 'number' && error.status >= 400 && error.status < 600) {
+    return error.status;
+  }
+  return defaultStatus;
+}
+
+async function assertAdminIfStrict(req: AuthRequest): Promise<void> {
+  const policy = await getActiveEnvironmentPolicy();
+  if (!policy.enforceStrictAdminRbac) return;
+  const dbUser = await getUserByUid(req.user!.uid);
+  if (!dbUser || dbUser.role !== 'admin') {
+    const err: any = new Error(
+      `Strict RBAC enforced in ${policy.mode} mode: Administrator role is required.`
+    );
+    err.status = 403;
+    throw err;
+  }
+}
+
+apiRouter.get('/health', async (_req, res) => {
+  try {
+    const policy = await getActiveEnvironmentPolicy();
+    res.json({
+      status: 'ok',
+      timestamp: new Date().toISOString(),
+      environment: policy.mode,
+      bootEnv: policy.bootEnv,
+      envLocked: policy.envLocked,
+      paymentGatewayMode: policy.paymentGatewayMode,
+      allowPaymentSimulation: policy.allowPaymentSimulation,
+      requireStrictSql: policy.requireStrictSql,
+      dbDriverActive: policy.dbDriverActive,
+    });
+  } catch {
+    const fallbackPolicy = resolveEnvironmentPolicy(getBootAppEnv(), 'json_fallback');
+    res.json({
+      status: 'ok',
+      timestamp: new Date().toISOString(),
+      environment: fallbackPolicy.mode,
+      bootEnv: fallbackPolicy.bootEnv,
+      envLocked: fallbackPolicy.envLocked,
+      paymentGatewayMode: fallbackPolicy.paymentGatewayMode,
+      allowPaymentSimulation: fallbackPolicy.allowPaymentSimulation,
+      requireStrictSql: fallbackPolicy.requireStrictSql,
+      dbDriverActive: fallbackPolicy.dbDriverActive,
+    });
+  }
+});
+
+apiRouter.get('/environment', async (_req, res) => {
+  try {
+    const policy = await getActiveEnvironmentPolicy();
+    res.json({ policy });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to read runtime environment policy',
+    });
+  }
+});
+
+apiRouter.patch('/environment', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    if (isAppEnvLocked()) {
+      return res.status(403).json({
+        error: 'Runtime environment switching is locked by LOCK_APP_ENV=true.',
+      });
+    }
+
+    const rawMode = String(req.body?.mode || '').trim().toLowerCase() as AppEnvironmentMode;
+    if (!VALID_ENV_MODES.includes(rawMode)) {
+      return res.status(400).json({
+        error: `Invalid environment mode. Expected one of: ${VALID_ENV_MODES.join(', ')}`,
+      });
+    }
+
+    await assertAdminIfStrict(req);
+
+    const actorEmail = req.user!.email || req.user!.uid;
+    const policy = await updateAppEnvironmentMode(rawMode, actorEmail);
+
+    try {
+      await appendAuditLog({
+        actorUid: req.user!.uid,
+        actorEmail,
+        actorRole: 'admin',
+        action: 'APP_ENV_MODE_CHANGED',
+        resourceType: 'environment',
+        resourceId: policy.mode,
+        metadata: {
+          mode: policy.mode,
+          paymentGatewayMode: policy.paymentGatewayMode,
+          allowPaymentSimulation: policy.allowPaymentSimulation,
+          requireStrictSql: policy.requireStrictSql,
+          autoSeedDemoData: policy.autoSeedDemoData,
+        },
+        ipAddress: req.ip,
+      });
+    } catch {
+      // Best-effort audit log when switching into strict production without PG connected
+    }
+
+    res.json({ policy });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to update runtime environment mode',
+    });
+  }
 });
 
 apiRouter.get('/bootstrap', optionalAuth, async (_req, res) => {
@@ -40,7 +167,9 @@ apiRouter.get('/bootstrap', optionalAuth, async (_req, res) => {
     res.json(data);
   } catch (error: any) {
     console.error('Bootstrap fetch failed:', error);
-    res.status(500).json({ error: error.message || 'Failed to load platform data' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Failed to load platform data',
+    });
   }
 });
 
@@ -132,17 +261,21 @@ apiRouter.post('/auth/2fa/disable', requireAuth, async (req: AuthRequest, res) =
   }
 });
 
-apiRouter.get('/users', requireAuth, async (_req, res) => {
+apiRouter.get('/users', requireAuth, async (req: AuthRequest, res) => {
   try {
+    await assertAdminIfStrict(req);
     const rows = await listUsers();
     res.json({ users: rows });
   } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Failed to fetch users' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Failed to fetch users',
+    });
   }
 });
 
 apiRouter.patch('/users/:uid/role', requireAuth, async (req: AuthRequest, res) => {
   try {
+    await assertAdminIfStrict(req);
     const targetUid = String(req.params.uid);
     const role = req.body?.role as 'admin' | 'photographer' | 'customer';
     if (!['admin', 'photographer', 'customer'].includes(role)) {
@@ -163,7 +296,9 @@ apiRouter.patch('/users/:uid/role', requireAuth, async (req: AuthRequest, res) =
     });
     res.json({ user: updated });
   } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Failed to update user role' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Failed to update user role',
+    });
   }
 });
 
@@ -227,12 +362,21 @@ apiRouter.post('/bookings', optionalAuth, async (req: AuthRequest, res) => {
     res.status(201).json({ ...result, qrDataUrl });
   } catch (error: any) {
     console.error('Create booking failed:', error);
-    res.status(500).json({ error: error.message || 'Failed to create booking' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Failed to create booking',
+    });
   }
 });
 
 apiRouter.post('/payments/:id/confirm', optionalAuth, async (req: AuthRequest, res) => {
   try {
+    const policy = await getActiveEnvironmentPolicy();
+    if (!policy.allowPaymentSimulation) {
+      return res.status(403).json({
+        error: `One-click payment simulation is disabled in ${policy.mode} mode. Awaiting verified gateway webhook settlement.`,
+      });
+    }
+
     const paymentId = Number(req.params.id);
     const result = await confirmPaymentAndNotify(paymentId, req.body?.externalRef);
     if (!result) return res.status(404).json({ error: 'Payment not found' });
@@ -250,12 +394,22 @@ apiRouter.post('/payments/:id/confirm', optionalAuth, async (req: AuthRequest, r
 
     res.json(result);
   } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Payment confirmation failed' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Payment confirmation failed',
+    });
   }
 });
 
 apiRouter.post('/webhooks/qris-gopay', async (req, res) => {
   try {
+    const configuredSecret = process.env.PAYMENT_WEBHOOK_SECRET;
+    if (configuredSecret) {
+      const incomingSecret = String(req.headers['x-webhook-secret'] || '');
+      if (incomingSecret !== configuredSecret) {
+        return res.status(401).json({ error: 'Invalid payment webhook secret' });
+      }
+    }
+
     const paymentId = Number(req.body?.paymentId);
     const externalRef = String(req.body?.transaction_id || `QRIS-WH-${Date.now()}`);
     if (!paymentId) return res.status(400).json({ error: 'paymentId required' });
@@ -263,7 +417,9 @@ apiRouter.post('/webhooks/qris-gopay', async (req, res) => {
     if (!result) return res.status(404).json({ error: 'Payment not found' });
     res.json({ received: true, ...result });
   } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Webhook error' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Webhook error',
+    });
   }
 });
 
@@ -306,7 +462,9 @@ apiRouter.patch('/bookings/:id', requireAuth, async (req: AuthRequest, res) => {
 
     res.json({ booking: updated });
   } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Booking update failed' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Booking update failed',
+    });
   }
 });
 
@@ -334,7 +492,9 @@ apiRouter.post('/packages', requireAuth, async (req: AuthRequest, res) => {
     });
     res.status(201).json({ package: pkg });
   } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Failed to create package' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Failed to create package',
+    });
   }
 });
 
@@ -356,7 +516,9 @@ apiRouter.post('/portfolio', requireAuth, async (req: AuthRequest, res) => {
     });
     res.status(201).json({ item });
   } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Failed to add portfolio item' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Failed to add portfolio item',
+    });
   }
 });
 
@@ -374,12 +536,15 @@ apiRouter.post('/reviews', optionalAuth, async (req: AuthRequest, res) => {
     });
     res.status(201).json({ review });
   } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Failed to submit review' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Failed to submit review',
+    });
   }
 });
 
 apiRouter.patch('/settings', requireAuth, async (req: AuthRequest, res) => {
   try {
+    await assertAdminIfStrict(req);
     const body = req.body || {};
     const allowed: Record<string, any> = { updatedBy: req.user!.email || req.user!.uid };
     const keys = [
@@ -410,7 +575,9 @@ apiRouter.patch('/settings', requireAuth, async (req: AuthRequest, res) => {
     });
     res.json({ settings: updated });
   } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Failed to update settings' });
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error.message || 'Failed to update settings',
+    });
   }
 });
 
@@ -550,5 +717,300 @@ apiRouter.post('/ai/moodboard', async (req, res) => {
           ? 'Studio image generation requires a billing-enabled Gemini API key in Settings > Secrets.'
           : msg,
     });
+  }
+});
+
+// ==================== SEPARATED GOOGLE DRIVE BACKUP & CDN ROUTES ====================
+
+function extractWorkspaceToken(req: express.Request): string | null {
+  const headerToken = req.headers['x-workspace-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  return null;
+}
+
+apiRouter.get('/drive/config', optionalAuth, async (_req, res) => {
+  try {
+    const config = await getDriveStorageConfig();
+    res.json({
+      googleDriveBackup: config.googleDriveBackup,
+      googleDriveCdn: config.googleDriveCdn,
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to read Google Drive configuration' });
+  }
+});
+
+apiRouter.patch('/drive/config', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const current = await getDriveStorageConfig();
+    const body = req.body || {};
+
+    const nextBackup = {
+      ...current.googleDriveBackup,
+      ...(body.googleDriveBackup || {}),
+    };
+    if (typeof body.isPrivateAppDataBackup === 'boolean') {
+      nextBackup.isPrivateAppDataBackup = body.isPrivateAppDataBackup;
+    }
+    nextBackup.visibilityMode = nextBackup.isPrivateAppDataBackup
+      ? 'private_appdata'
+      : 'open_mydrive';
+    nextBackup.appManagedOnly = true;
+
+    const nextCdn = {
+      ...current.googleDriveCdn,
+      ...(body.googleDriveCdn || {}),
+    };
+
+    const nextStorage = {
+      ...current,
+      googleDriveBackup: nextBackup,
+      googleDriveCdn: nextCdn,
+    };
+
+    await updatePlatformSettings({
+      storageConfigJson: JSON.stringify(nextStorage),
+      updatedBy: req.user!.email || req.user!.uid,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'DRIVE_SEPARATED_CONFIG_UPDATED',
+      resourceType: 'storage_config',
+      resourceId: nextBackup.visibilityMode,
+      metadata: {
+        isPrivateAppDataBackup: nextBackup.isPrivateAppDataBackup,
+        backupEnabled: nextBackup.enabled,
+        cdnEnabled: nextCdn.enabled,
+        cdnAutoShareEveryone: nextCdn.autoShareEveryone,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      googleDriveBackup: nextBackup,
+      googleDriveCdn: nextCdn,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to save Google Drive config',
+    });
+  }
+});
+
+apiRouter.get('/drive/backup/files', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceToken = extractWorkspaceToken(req);
+    if (!workspaceToken) {
+      return res.status(401).json({
+        error: 'Google Workspace access token required. Please sign in with Google SSO.',
+      });
+    }
+    const result = await listDriveBackups(workspaceToken);
+    res.json(result);
+  } catch (error: any) {
+    const status = error?.status === 401 || error?.status === 403 ? error.status : 500;
+    res.status(status).json({ error: error?.message || 'Failed to list Google Drive backups' });
+  }
+});
+
+apiRouter.post('/drive/backup', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceToken = extractWorkspaceToken(req);
+    if (!workspaceToken) {
+      return res.status(401).json({
+        error: 'Google Workspace access token required. Please sign in with Google SSO.',
+      });
+    }
+
+    const result = await runDriveBackupSnapshot(
+      workspaceToken,
+      req.user!.email || req.user!.uid
+    );
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: result.isPrivateAppDataBackup
+        ? 'DRIVE_BACKUP_PRIVATE_APPDATA'
+        : 'DRIVE_BACKUP_OPEN_MYDRIVE',
+      resourceType: 'google_drive_backup',
+      resourceId: result.file.id,
+      metadata: {
+        fileName: result.file.name,
+        visibilityMode: result.visibilityMode,
+        counts: result.counts,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json(result);
+  } catch (error: any) {
+    const status = error?.status === 401 || error?.status === 403 ? error.status : 500;
+    res.status(status).json({ error: error?.message || 'Google Drive backup failed' });
+  }
+});
+
+apiRouter.get('/drive/backup/:fileId/download', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceToken = extractWorkspaceToken(req);
+    if (!workspaceToken) {
+      return res.status(401).json({ error: 'Google Workspace access token required.' });
+    }
+    const { meta, snapshot } = await fetchDriveBackupSnapshotJson(
+      workspaceToken,
+      String(req.params.fileId)
+    );
+    res.json({ fileName: meta.name, snapshot });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to download backup snapshot' });
+  }
+});
+
+apiRouter.post('/drive/backup/:fileId/restore', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const workspaceToken = extractWorkspaceToken(req);
+    if (!workspaceToken) {
+      return res.status(401).json({ error: 'Google Workspace access token required.' });
+    }
+    const fileId = String(req.params.fileId);
+    const { meta, snapshot } = await fetchDriveBackupSnapshotJson(workspaceToken, fileId);
+    const restored = await restoreFullSnapshot(snapshot);
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'DRIVE_BACKUP_SNAPSHOT_RESTORED',
+      resourceType: 'google_drive_backup',
+      resourceId: fileId,
+      metadata: { fileName: meta.name, counts: restored.counts },
+      ipAddress: req.ip,
+    });
+
+    res.json({ fileName: meta.name, ...restored });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Backup restore failed',
+    });
+  }
+});
+
+apiRouter.delete('/drive/backup/:fileId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceToken = extractWorkspaceToken(req);
+    if (!workspaceToken) {
+      return res.status(401).json({ error: 'Google Workspace access token required.' });
+    }
+    const result = await deleteDriveAppFile(workspaceToken, String(req.params.fileId));
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'DRIVE_BACKUP_DELETED',
+      resourceType: 'google_drive_backup',
+      resourceId: result.id,
+      metadata: { fileName: result.name },
+      ipAddress: req.ip,
+    });
+    res.json(result);
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to delete backup snapshot' });
+  }
+});
+
+apiRouter.get('/drive/cdn/files', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceToken = extractWorkspaceToken(req);
+    if (!workspaceToken) {
+      return res.status(401).json({
+        error: 'Google Workspace access token required. Please sign in with Google SSO.',
+      });
+    }
+    const result = await listDriveCdnFiles(workspaceToken);
+    res.json(result);
+  } catch (error: any) {
+    const status = error?.status === 401 || error?.status === 403 ? error.status : 500;
+    res.status(status).json({ error: error?.message || 'Failed to list Google Drive CDN files' });
+  }
+});
+
+apiRouter.post('/drive/cdn/upload', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceToken = extractWorkspaceToken(req);
+    if (!workspaceToken) {
+      return res.status(401).json({
+        error: 'Google Workspace access token required. Please sign in with Google SSO.',
+      });
+    }
+
+    const { fileName, mimeType, base64Data, merchantId, bookingCode } = req.body || {};
+    if (!fileName || !base64Data) {
+      return res.status(400).json({ error: 'fileName and base64Data are required' });
+    }
+
+    const cleanBase64 = String(base64Data).includes(',')
+      ? String(base64Data).split(',')[1]
+      : String(base64Data);
+    const buffer = Buffer.from(cleanBase64, 'base64');
+
+    const uploaded = await uploadFileToDriveCdn(workspaceToken, {
+      fileName: String(fileName),
+      mimeType: String(mimeType || 'image/jpeg'),
+      buffer,
+      merchantId: merchantId ? Number(merchantId) : undefined,
+      bookingCode: bookingCode ? String(bookingCode) : undefined,
+      actorEmail: req.user!.email || req.user!.uid,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'photographer',
+      actorRole: 'photographer',
+      action: 'DRIVE_CDN_ASSET_UPLOADED',
+      resourceType: 'google_drive_cdn',
+      resourceId: uploaded.id,
+      metadata: {
+        fileName: uploaded.name,
+        sharedForEveryone: uploaded.sharedForEveryone,
+        directCdnUrl: uploaded.directCdnUrl,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ file: uploaded });
+  } catch (error: any) {
+    const status = error?.status === 401 || error?.status === 403 ? error.status : 500;
+    res.status(status).json({ error: error?.message || 'Google Drive CDN upload failed' });
+  }
+});
+
+apiRouter.delete('/drive/cdn/files/:fileId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const workspaceToken = extractWorkspaceToken(req);
+    if (!workspaceToken) {
+      return res.status(401).json({ error: 'Google Workspace access token required.' });
+    }
+    const result = await deleteDriveAppFile(workspaceToken, String(req.params.fileId));
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'DRIVE_CDN_ASSET_DELETED',
+      resourceType: 'google_drive_cdn',
+      resourceId: result.id,
+      metadata: { fileName: result.name },
+      ipAddress: req.ip,
+    });
+    res.json(result);
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to delete CDN file' });
   }
 });

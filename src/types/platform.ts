@@ -152,6 +152,71 @@ export interface AuditLog {
   createdAt: string;
 }
 
+export interface GoogleDriveBackupConfig {
+  enabled: boolean;
+  isPrivateAppDataBackup: boolean;
+  visibilityMode: 'private_appdata' | 'open_mydrive';
+  openFolderName: string;
+  openFolderId: string;
+  includeFullSnapshot: boolean;
+  appManagedOnly: boolean;
+  lastBackupAt: string;
+  lastBackupFileId: string;
+}
+
+export interface GoogleDriveCdnConfig {
+  enabled: boolean;
+  folderName: string;
+  folderId: string;
+  autoShareEveryone: boolean;
+  publicDomainPrefix: string;
+  lastUploadAt: string;
+}
+
+export interface StorageConfig {
+  primaryDriver: string;
+  backupDriver: string;
+  cdnBaseUrl: string;
+  cdnProvider: string;
+  s3Endpoint: string;
+  s3Bucket: string;
+  gcsBucket: string;
+  azureContainer: string;
+  googleDriveCdn: GoogleDriveCdnConfig;
+  googleDriveBackup: GoogleDriveBackupConfig;
+}
+
+export interface DriveFileRecord {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  createdTime: string;
+  modifiedTime?: string;
+  webViewLink?: string;
+  webContentLink?: string;
+  directCdnUrl?: string;
+  sharedForEveryone?: boolean;
+  space?: 'appDataFolder' | 'drive';
+  visibilityMode?: 'private_appdata' | 'open_mydrive' | 'public_cdn';
+}
+
+export type AppEnvironmentMode = 'demo' | 'development' | 'staging' | 'production';
+
+export interface EnvironmentPolicy {
+  mode: AppEnvironmentMode;
+  bootEnv: AppEnvironmentMode;
+  envLocked: boolean;
+  paymentGatewayMode: 'sandbox' | 'live';
+  allowPaymentSimulation: boolean;
+  allowDbFallback: boolean;
+  requireStrictSql: boolean;
+  autoSeedDemoData: boolean;
+  enforceStrictAdminRbac: boolean;
+  exposeVerboseErrors: boolean;
+  dbDriverActive: 'postgresql' | 'json_fallback';
+}
+
 export interface BootstrapPayload {
   merchants: Merchant[];
   packages: PackageItem[];
@@ -162,4 +227,5 @@ export interface BootstrapPayload {
   notificationsLog: NotificationLog[];
   platformSettings: PlatformSettings;
   auditLogs: AuditLog[];
+  environmentPolicy?: EnvironmentPolicy;
 }

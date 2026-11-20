@@ -16,6 +16,21 @@ import {
 } from './schema.ts';
 import { INITIAL_SEED } from './seed-data.ts';
 import { generateDynamicQrisPayload } from '../lib/qris.ts';
+import {
+  getBootAppEnv,
+  isAppEnvLocked,
+  normalizeAppEnv,
+  resolveEnvironmentPolicy,
+} from '../lib/env-policy.ts';
+import type { AppEnvironmentMode, EnvironmentPolicy } from '../types/platform.ts';
+
+export class StrictSqlUnavailableError extends Error {
+  status = 503;
+  constructor(message = 'Production mode requires an active PostgreSQL connection. JSON fallback is disabled.') {
+    super(message);
+    this.name = 'StrictSqlUnavailableError';
+  }
+}
 
 function toIso(val: Date | string | null | undefined): string {
   if (!val) return new Date().toISOString();
@@ -56,30 +71,76 @@ const DATA_DIR = path.resolve(process.cwd(), '.data');
 const STORE_PATH = path.join(DATA_DIR, 'lensastudio-store.json');
 
 let memoryStore: FallbackStore | null = null;
+let cachedAppEnvMode: AppEnvironmentMode | null = null;
+let lastDbDriverActive: 'postgresql' | 'json_fallback' = 'postgresql';
 
-function loadFallbackStore(): FallbackStore {
+function extractModeFromDbJson(dbEndpointsJson?: string): AppEnvironmentMode | null {
+  if (!dbEndpointsJson) return null;
+  try {
+    const parsed = JSON.parse(dbEndpointsJson);
+    if (parsed?.appEnvMode) return normalizeAppEnv(parsed.appEnvMode);
+  } catch {
+    // ignore malformed json
+  }
+  return null;
+}
+
+function getEffectiveAppEnvMode(): AppEnvironmentMode {
+  if (isAppEnvLocked()) return getBootAppEnv();
+  if (cachedAppEnvMode) return cachedAppEnvMode;
+  try {
+    if (fs.existsSync(STORE_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(STORE_PATH, 'utf-8')) as FallbackStore;
+      const fromStore = extractModeFromDbJson(raw?.platformSettings?.dbEndpointsJson);
+      if (fromStore) {
+        cachedAppEnvMode = fromStore;
+        return fromStore;
+      }
+    }
+  } catch {
+    // fallback to boot env
+  }
+  return getBootAppEnv();
+}
+
+function loadFallbackStore(allowSeed = true): FallbackStore {
   if (memoryStore) return memoryStore;
   try {
     if (fs.existsSync(STORE_PATH)) {
       const raw = fs.readFileSync(STORE_PATH, 'utf-8');
       memoryStore = JSON.parse(raw) as FallbackStore;
+      const fromStore = extractModeFromDbJson(memoryStore?.platformSettings?.dbEndpointsJson);
+      if (fromStore) cachedAppEnvMode = fromStore;
       return memoryStore;
     }
   } catch {
     // Initialize fresh fallback store if disk read fails
   }
-  memoryStore = {
-    users: [],
-    merchants: structuredClone(INITIAL_SEED.merchants),
-    packages: structuredClone(INITIAL_SEED.packages),
-    portfolioItems: structuredClone(INITIAL_SEED.portfolioItems),
-    bookings: structuredClone(INITIAL_SEED.bookings),
-    payments: structuredClone(INITIAL_SEED.payments),
-    reviews: structuredClone(INITIAL_SEED.reviews),
-    notificationsLog: structuredClone(INITIAL_SEED.notificationsLog),
-    platformSettings: structuredClone(INITIAL_SEED.platformSettings),
-    auditLogs: structuredClone(INITIAL_SEED.auditLogs),
-  };
+  memoryStore = allowSeed
+    ? {
+        users: [],
+        merchants: structuredClone(INITIAL_SEED.merchants),
+        packages: structuredClone(INITIAL_SEED.packages),
+        portfolioItems: structuredClone(INITIAL_SEED.portfolioItems),
+        bookings: structuredClone(INITIAL_SEED.bookings),
+        payments: structuredClone(INITIAL_SEED.payments),
+        reviews: structuredClone(INITIAL_SEED.reviews),
+        notificationsLog: structuredClone(INITIAL_SEED.notificationsLog),
+        platformSettings: structuredClone(INITIAL_SEED.platformSettings),
+        auditLogs: structuredClone(INITIAL_SEED.auditLogs),
+      }
+    : {
+        users: [],
+        merchants: [],
+        packages: [],
+        portfolioItems: [],
+        bookings: [],
+        payments: [],
+        reviews: [],
+        notificationsLog: [],
+        platformSettings: structuredClone(INITIAL_SEED.platformSettings),
+        auditLogs: [],
+      };
   saveFallbackStore(memoryStore);
   return memoryStore;
 }
@@ -115,15 +176,25 @@ function extractErrorDetails(error: unknown): string {
   return parts.join(' | ');
 }
 
-async function withPgOrFallback<T>(pgFn: () => Promise<T>, fallbackFn: (store: FallbackStore) => T): Promise<T> {
-  if (Date.now() < pgUnavailableUntil) {
-    return fallbackFn(loadFallbackStore());
+async function withPgOrFallback<T>(
+  pgFn: () => Promise<T>,
+  fallbackFn: (store: FallbackStore) => T,
+  options: { allowUnlockedProductionReadFallback?: boolean } = {}
+): Promise<T> {
+  const policy = resolveEnvironmentPolicy(getEffectiveAppEnvMode(), lastDbDriverActive);
+
+  if (Date.now() < pgUnavailableUntil && policy.allowDbFallback) {
+    lastDbDriverActive = 'json_fallback';
+    return fallbackFn(loadFallbackStore(policy.autoSeedDemoData));
   }
+
   try {
-    return await pgFn();
+    const result = await pgFn();
+    lastDbDriverActive = 'postgresql';
+    return result;
   } catch (error) {
     const details = extractErrorDetails(error);
-    if (
+    const isConnectionOrSchemaMissing =
       details.includes('ENOENT') ||
       details.includes('ECONNREFUSED') ||
       details.includes('ETIMEDOUT') ||
@@ -134,32 +205,47 @@ async function withPgOrFallback<T>(pgFn: () => Promise<T>, fallbackFn: (store: F
       details.includes('42P01') ||
       details.includes('3D000') ||
       details.includes('28P01') ||
-      details.includes('PERMISSION_DENIED')
-    ) {
+      details.includes('PERMISSION_DENIED');
+
+    if (isConnectionOrSchemaMissing) {
+      lastDbDriverActive = 'json_fallback';
+      const canFallback =
+        policy.allowDbFallback ||
+        (!policy.envLocked && Boolean(options.allowUnlockedProductionReadFallback));
+
+      if (!canFallback) {
+        throw new StrictSqlUnavailableError();
+      }
+
       pgUnavailableUntil = Date.now() + 30_000;
-      const store = loadFallbackStore();
+      const store = loadFallbackStore(policy.autoSeedDemoData);
       return fallbackFn(store);
     }
     throw new Error('Database operation failed. Please try again later.', { cause: error });
   }
 }
 
-async function ensurePgSeeded() {
+async function ensurePgSeeded(allowSeed: boolean) {
+  const existingSettings = await db.select({ id: platformSettings.id }).from(platformSettings).limit(1);
+  if (existingSettings.length === 0) {
+    await db.insert(platformSettings).values({
+      tenancyMode: INITIAL_SEED.platformSettings.tenancyMode,
+      primaryMerchantId: INITIAL_SEED.platformSettings.primaryMerchantId,
+      themeMode: INITIAL_SEED.platformSettings.themeMode,
+      activeThemeXml: INITIAL_SEED.platformSettings.activeThemeXml,
+      customCss: INITIAL_SEED.platformSettings.customCss,
+      smtpConfigJson: INITIAL_SEED.platformSettings.smtpConfigJson,
+      whatsappConfigJson: INITIAL_SEED.platformSettings.whatsappConfigJson,
+      storageConfigJson: INITIAL_SEED.platformSettings.storageConfigJson,
+      dbEndpointsJson: INITIAL_SEED.platformSettings.dbEndpointsJson,
+      updatedBy: 'seed',
+    });
+  }
+
+  if (!allowSeed) return;
+
   const existing = await db.select({ id: merchants.id }).from(merchants).limit(1);
   if (existing.length > 0) return;
-
-  await db.insert(platformSettings).values({
-    tenancyMode: INITIAL_SEED.platformSettings.tenancyMode,
-    primaryMerchantId: INITIAL_SEED.platformSettings.primaryMerchantId,
-    themeMode: INITIAL_SEED.platformSettings.themeMode,
-    activeThemeXml: INITIAL_SEED.platformSettings.activeThemeXml,
-    customCss: INITIAL_SEED.platformSettings.customCss,
-    smtpConfigJson: INITIAL_SEED.platformSettings.smtpConfigJson,
-    whatsappConfigJson: INITIAL_SEED.platformSettings.whatsappConfigJson,
-    storageConfigJson: INITIAL_SEED.platformSettings.storageConfigJson,
-    dbEndpointsJson: INITIAL_SEED.platformSettings.dbEndpointsJson,
-    updatedBy: 'seed',
-  });
 
   for (const m of INITIAL_SEED.merchants) {
     await db.insert(merchants).values({
@@ -344,9 +430,11 @@ export async function updateUserTwoFactor(uid: string, enabled: boolean, secret:
 }
 
 export async function getBootstrapData() {
+  const prePolicy = resolveEnvironmentPolicy(getEffectiveAppEnvMode(), lastDbDriverActive);
+
   return withPgOrFallback(
     async () => {
-      await ensurePgSeeded();
+      await ensurePgSeeded(prePolicy.autoSeedDemoData);
       const [
         allMerchants,
         allPackages,
@@ -384,12 +472,36 @@ export async function getBootstrapData() {
             updatedBy: rawSettings.updatedBy,
           }
         : INITIAL_SEED.platformSettings;
+      const persistedMode = extractModeFromDbJson(normalizedSettings.dbEndpointsJson);
+      if (persistedMode) cachedAppEnvMode = persistedMode;
+      const policy = resolveEnvironmentPolicy(persistedMode ?? getEffectiveAppEnvMode(), 'postgresql');
+
+      const seedMerchantIds = new Set(
+        allMerchants.filter((m) => m.ownerUid.startsWith('seed-')).map((m) => m.id)
+      );
+      const visibleMerchants = policy.autoSeedDemoData
+        ? allMerchants
+        : allMerchants.filter((m) => !m.ownerUid.startsWith('seed-'));
+      const visibleBookings = policy.autoSeedDemoData
+        ? allBookings
+        : allBookings.filter((b) => !b.customerUid.startsWith('seed-'));
+      const visibleBookingIds = new Set(visibleBookings.map((b) => b.id));
+
       return {
-        merchants: allMerchants.map(({ createdAt: _c, ...rest }) => rest),
-        packages: allPackages.map(({ createdAt: _c, ...rest }) => rest),
-        portfolioItems: allPortfolio.map(({ createdAt: _c, ...rest }) => rest),
-        bookings: allBookings.map(({ createdAt: _c, ...rest }) => rest),
-        payments: allPayments.map((p) => ({
+        merchants: visibleMerchants.map(({ createdAt: _c, ...rest }) => rest),
+        packages: (policy.autoSeedDemoData
+          ? allPackages
+          : allPackages.filter((p) => !seedMerchantIds.has(p.merchantId))
+        ).map(({ createdAt: _c, ...rest }) => rest),
+        portfolioItems: (policy.autoSeedDemoData
+          ? allPortfolio
+          : allPortfolio.filter((i) => !seedMerchantIds.has(i.merchantId))
+        ).map(({ createdAt: _c, ...rest }) => rest),
+        bookings: visibleBookings.map(({ createdAt: _c, ...rest }) => rest),
+        payments: (policy.autoSeedDemoData
+          ? allPayments
+          : allPayments.filter((p) => visibleBookingIds.has(p.bookingId))
+        ).map((p) => ({
           id: p.id,
           bookingId: p.bookingId,
           merchantId: p.merchantId,
@@ -401,8 +513,14 @@ export async function getBootstrapData() {
           externalRef: p.externalRef,
           paidAt: toIsoNullable(p.paidAt) ?? '',
         })),
-        reviews: allReviews.map(({ createdAt: _c, ...rest }) => rest),
-        notificationsLog: allNotifications.map((n) => ({
+        reviews: (policy.autoSeedDemoData
+          ? allReviews
+          : allReviews.filter((r) => !r.customerUid.startsWith('seed-'))
+        ).map(({ createdAt: _c, ...rest }) => rest),
+        notificationsLog: (policy.autoSeedDemoData
+          ? allNotifications
+          : allNotifications.filter((n) => !n.bookingId || visibleBookingIds.has(n.bookingId))
+        ).map((n) => ({
           ...n,
           sentAt: toIso(n.sentAt),
         })),
@@ -411,20 +529,112 @@ export async function getBootstrapData() {
           ...l,
           createdAt: toIso(l.createdAt),
         })),
+        environmentPolicy: policy,
       };
     },
-    (store) => ({
-      merchants: store.merchants,
-      packages: store.packages,
-      portfolioItems: store.portfolioItems,
-      bookings: store.bookings,
-      payments: store.payments,
-      reviews: store.reviews,
-      notificationsLog: store.notificationsLog,
-      platformSettings: store.platformSettings,
-      auditLogs: store.auditLogs,
-    })
+    (store) => {
+      const persistedMode = extractModeFromDbJson(store.platformSettings.dbEndpointsJson);
+      if (persistedMode) cachedAppEnvMode = persistedMode;
+      const policy = resolveEnvironmentPolicy(
+        persistedMode ?? getEffectiveAppEnvMode(),
+        'json_fallback'
+      );
+
+      const seedMerchantIds = new Set(
+        store.merchants.filter((m) => m.ownerUid.startsWith('seed-')).map((m) => m.id)
+      );
+      const visibleMerchants = policy.autoSeedDemoData
+        ? store.merchants
+        : store.merchants.filter((m) => !m.ownerUid.startsWith('seed-'));
+      const visibleBookings = policy.autoSeedDemoData
+        ? store.bookings
+        : store.bookings.filter((b) => !b.customerUid.startsWith('seed-'));
+      const visibleBookingIds = new Set(visibleBookings.map((b) => b.id));
+
+      return {
+        merchants: visibleMerchants,
+        packages: policy.autoSeedDemoData
+          ? store.packages
+          : store.packages.filter((p) => !seedMerchantIds.has(p.merchantId)),
+        portfolioItems: policy.autoSeedDemoData
+          ? store.portfolioItems
+          : store.portfolioItems.filter((i) => !seedMerchantIds.has(i.merchantId)),
+        bookings: visibleBookings,
+        payments: policy.autoSeedDemoData
+          ? store.payments
+          : store.payments.filter((p) => visibleBookingIds.has(p.bookingId)),
+        reviews: policy.autoSeedDemoData
+          ? store.reviews
+          : store.reviews.filter((r) => !r.customerUid.startsWith('seed-')),
+        notificationsLog: policy.autoSeedDemoData
+          ? store.notificationsLog
+          : store.notificationsLog.filter((n) => !n.bookingId || visibleBookingIds.has(n.bookingId)),
+        platformSettings: store.platformSettings,
+        auditLogs: store.auditLogs,
+        environmentPolicy: policy,
+      };
+    },
+    { allowUnlockedProductionReadFallback: true }
   );
+}
+
+export async function getActiveEnvironmentPolicy(): Promise<EnvironmentPolicy> {
+  const data = await getBootstrapData();
+  return data.environmentPolicy;
+}
+
+export async function updateAppEnvironmentMode(
+  nextMode: AppEnvironmentMode,
+  actorEmail: string
+): Promise<EnvironmentPolicy> {
+  if (isAppEnvLocked()) {
+    throw new Error('Environment mode is locked by LOCK_APP_ENV=true on this deployment.');
+  }
+
+  cachedAppEnvMode = nextMode;
+  pgUnavailableUntil = 0; // Re-probe PostgreSQL whenever environment mode changes
+
+  await withPgOrFallback(
+    async () => {
+      const rows = await db.select().from(platformSettings).limit(1);
+      const rawDb = rows[0]?.dbEndpointsJson || INITIAL_SEED.platformSettings.dbEndpointsJson;
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(rawDb);
+      } catch {
+        parsed = {};
+      }
+      const nextDbJson = JSON.stringify({ ...parsed, appEnvMode: nextMode });
+      if (rows.length > 0) {
+        await db
+          .update(platformSettings)
+          .set({ dbEndpointsJson: nextDbJson, updatedBy: actorEmail, updatedAt: new Date() })
+          .where(eq(platformSettings.id, rows[0].id));
+      } else {
+        await db.insert(platformSettings).values({
+          ...INITIAL_SEED.platformSettings,
+          dbEndpointsJson: nextDbJson,
+          updatedBy: actorEmail,
+        });
+      }
+      return true;
+    },
+    (store) => {
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(store.platformSettings.dbEndpointsJson || '{}');
+      } catch {
+        parsed = {};
+      }
+      store.platformSettings.dbEndpointsJson = JSON.stringify({ ...parsed, appEnvMode: nextMode });
+      store.platformSettings.updatedBy = actorEmail;
+      saveFallbackStore(store);
+      return true;
+    },
+    { allowUnlockedProductionReadFallback: true }
+  );
+
+  return resolveEnvironmentPolicy(nextMode, lastDbDriverActive);
 }
 
 export async function createBookingWithPayment(input: {
@@ -964,6 +1174,92 @@ export async function logNotification(entry: {
       store.notificationsLog.unshift(notif);
       saveFallbackStore(store);
       return notif;
+    }
+  );
+}
+
+export async function restoreFullSnapshot(snapshot: {
+  merchants?: typeof INITIAL_SEED.merchants;
+  packages?: typeof INITIAL_SEED.packages;
+  portfolioItems?: typeof INITIAL_SEED.portfolioItems;
+  bookings?: typeof INITIAL_SEED.bookings;
+  payments?: typeof INITIAL_SEED.payments;
+  reviews?: typeof INITIAL_SEED.reviews;
+  notificationsLog?: typeof INITIAL_SEED.notificationsLog;
+  platformSettings?: Partial<typeof INITIAL_SEED.platformSettings>;
+}) {
+  return withPgOrFallback(
+    async () => {
+      if (snapshot.platformSettings) {
+        const rows = await db.select().from(platformSettings).limit(1);
+        const safeSettings = {
+          tenancyMode: snapshot.platformSettings.tenancyMode,
+          primaryMerchantId: snapshot.platformSettings.primaryMerchantId,
+          themeMode: snapshot.platformSettings.themeMode,
+          activeThemeXml: snapshot.platformSettings.activeThemeXml,
+          customCss: snapshot.platformSettings.customCss,
+          storageConfigJson: snapshot.platformSettings.storageConfigJson,
+          dbEndpointsJson: snapshot.platformSettings.dbEndpointsJson,
+          updatedBy: 'backup-restore',
+          updatedAt: new Date(),
+        };
+        if (rows.length > 0) {
+          await db.update(platformSettings).set(safeSettings).where(eq(platformSettings.id, rows[0].id));
+        }
+      }
+      return {
+        restored: true,
+        counts: {
+          merchants: snapshot.merchants?.length ?? 0,
+          packages: snapshot.packages?.length ?? 0,
+          portfolioItems: snapshot.portfolioItems?.length ?? 0,
+          bookings: snapshot.bookings?.length ?? 0,
+          payments: snapshot.payments?.length ?? 0,
+          reviews: snapshot.reviews?.length ?? 0,
+        },
+      };
+    },
+    (store) => {
+      if (Array.isArray(snapshot.merchants) && snapshot.merchants.length > 0) {
+        store.merchants = structuredClone(snapshot.merchants);
+      }
+      if (Array.isArray(snapshot.packages) && snapshot.packages.length > 0) {
+        store.packages = structuredClone(snapshot.packages);
+      }
+      if (Array.isArray(snapshot.portfolioItems) && snapshot.portfolioItems.length > 0) {
+        store.portfolioItems = structuredClone(snapshot.portfolioItems);
+      }
+      if (Array.isArray(snapshot.bookings)) {
+        store.bookings = structuredClone(snapshot.bookings);
+      }
+      if (Array.isArray(snapshot.payments)) {
+        store.payments = structuredClone(snapshot.payments);
+      }
+      if (Array.isArray(snapshot.reviews)) {
+        store.reviews = structuredClone(snapshot.reviews);
+      }
+      if (Array.isArray(snapshot.notificationsLog)) {
+        store.notificationsLog = structuredClone(snapshot.notificationsLog);
+      }
+      if (snapshot.platformSettings) {
+        store.platformSettings = {
+          ...store.platformSettings,
+          ...snapshot.platformSettings,
+          updatedBy: 'backup-restore',
+        };
+      }
+      saveFallbackStore(store);
+      return {
+        restored: true,
+        counts: {
+          merchants: store.merchants.length,
+          packages: store.packages.length,
+          portfolioItems: store.portfolioItems.length,
+          bookings: store.bookings.length,
+          payments: store.payments.length,
+          reviews: store.reviews.length,
+        },
+      };
     }
   );
 }

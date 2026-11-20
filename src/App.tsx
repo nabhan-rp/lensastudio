@@ -213,7 +213,9 @@ export default function App() {
 
   const scopedMerchants =
     tenancyMode === 'single_merchant'
-      ? [primaryStudio]
+      ? primaryStudio
+        ? [primaryStudio]
+        : []
       : selectedMerchantFilter === 'all'
         ? data.merchants
         : data.merchants.filter((m) => m.id === selectedMerchantFilter);
@@ -273,6 +275,7 @@ export default function App() {
               customCss,
             }}
             auditLogs={data.auditLogs}
+            environmentPolicy={data.environmentPolicy}
             onRefreshData={fetchBootstrap}
             onThemeUpdated={(mode, xml, css) => {
               setThemeMode(mode);
@@ -307,7 +310,7 @@ export default function App() {
                   <div className="mt-8 flex flex-wrap items-center gap-4">
                     <button
                       type="button"
-                      onClick={() => openBooking(tenancyMode === 'single_merchant' ? primaryStudio.id : undefined)}
+                      onClick={() => openBooking(tenancyMode === 'single_merchant' ? primaryStudio?.id : undefined)}
                       className="px-6 py-3 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-sm font-semibold hover:opacity-90 transition-opacity cursor-pointer"
                     >
                       {t.hero.primaryCta}
@@ -325,7 +328,7 @@ export default function App() {
                 <div className="lg:col-span-6 overflow-hidden rounded-2xl border border-[var(--border-hairline)] min-h-[340px]">
                   <ResilientPhoto
                     src={
-                      tenancyMode === 'single_merchant'
+                      tenancyMode === 'single_merchant' && primaryStudio?.coverUrl
                         ? primaryStudio.coverUrl
                         : '/src/assets/images/hero_editorial_studio_1795157744580.jpg'
                     }
@@ -373,14 +376,14 @@ export default function App() {
                 <div>
                   <h2 className="font-editorial text-3xl font-semibold text-[var(--text-primary)]">
                     {tenancyMode === 'single_merchant'
-                      ? primaryStudio.studioName
+                      ? primaryStudio?.studioName || 'LensaStudio Flagship'
                       : language === 'id'
                         ? 'Studio Fotografi Terkurasi'
                         : 'Curated Partner Studios'}
                   </h2>
                   <p className="mt-1.5 text-sm text-[var(--text-muted)]">
                     {tenancyMode === 'single_merchant'
-                      ? primaryStudio.tagline
+                      ? primaryStudio?.tagline || t.hero.leadSingle
                       : language === 'id'
                         ? 'Arsitektur multi-tenant terisolasi — pilih studio untuk menyaring portofolio & paket.'
                         : 'Tenant-isolated studio storefronts — select a studio to filter works and packages.'}
@@ -398,8 +401,16 @@ export default function App() {
                 )}
               </div>
 
+              {(tenancyMode === 'single_merchant' ? (primaryStudio ? [primaryStudio] : []) : data.merchants).length === 0 ? (
+                <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 text-xs text-[var(--text-muted)]">
+                  {language === 'id'
+                    ? 'Data studio demo disembunyikan pada mode Production. Tambahkan studio nyata melalui SQL atau alihkan mode lingkungan di Dashboard Admin.'
+                    : 'Demo seed studios are hidden in Production mode. Provision live studios in PostgreSQL or switch environment mode in Admin Console.'}
+                </div>
+              ) : null}
+
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                {(tenancyMode === 'single_merchant' ? [primaryStudio] : data.merchants).map((studio) => {
+                {(tenancyMode === 'single_merchant' ? (primaryStudio ? [primaryStudio] : []) : data.merchants).map((studio) => {
                   const isFiltered = selectedMerchantFilter === studio.id;
                   return (
                     <article
@@ -620,6 +631,7 @@ export default function App() {
         language={language}
         currency={currency}
         user={user}
+        environmentPolicy={data.environmentPolicy}
         onRefreshData={fetchBootstrap}
       />
 
