@@ -1,0 +1,58 @@
+<?php
+/**
+ * LensaStudio — Open-Source QRIS GoPay Webhook & Signature Verifier Bridge
+ * Rename to `qris_gopay_webhook.php` when deploying to a PHP 8.2+ host.
+ */
+declare(strict_types=1);
+
+header('Content-Type: application/json; charset=utf-8');
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    http_response_code(405);
+    echo json_encode(['error' => 'Method Not Allowed']);
+    exit;
+}
+
+$rawBody = file_get_contents('php://input');
+$payload = json_decode($rawBody ?: '{}', true);
+
+$webhookSecret = getenv('QRIS_WEBHOOK_SECRET') ?: '';
+$receivedSig = $_SERVER['HTTP_X_QRIS_SIGNATURE'] ?? '';
+
+if ($webhookSecret !== '') {
+    $expectedSig = hash_hmac('sha256', $rawBody ?: '', $webhookSecret);
+    if (!hash_equals($expectedSig, $receivedSig)) {
+        http_response_code(401);
+        echo json_encode(['error' => 'Invalid QRIS webhook signature']);
+        exit;
+    }
+}
+
+$paymentId = (int) ($payload['paymentId'] ?? 0);
+$txRef = (string) ($payload['transaction_id'] ?? ('QRIS-PHP-' . time()));
+
+if ($paymentId <= 0) {
+    http_response_code(400);
+    echo json_encode(['error' => 'paymentId is required']);
+    exit;
+}
+
+$nodeOrigin = rtrim(getenv('LENSASTUDIO_API_ORIGIN') ?: 'http://localhost:3000', '/');
+$ch = curl_init($nodeOrigin . '/api/webhooks/qris-gopay');
+curl_setopt_array($ch, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_POST => true,
+    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+    CURLOPT_POSTFIELDS => json_encode([
+        'paymentId' => $paymentId,
+        'transaction_id' => $txRef,
+    ]),
+    CURLOPT_TIMEOUT => 10,
+]);
+
+$response = curl_exec($ch);
+$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE) ?: 502;
+curl_close($ch);
+
+http_response_code($httpCode);
+echo $response ?: json_encode(['status' => 'forwarded']);

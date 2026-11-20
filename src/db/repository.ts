@@ -1,0 +1,969 @@
+import fs from 'fs';
+import path from 'path';
+import { desc, eq } from 'drizzle-orm';
+import { db } from './index.ts';
+import {
+  auditLogs,
+  bookings,
+  merchants,
+  notificationsLog,
+  packages,
+  payments,
+  platformSettings,
+  portfolioItems,
+  reviews,
+  users,
+} from './schema.ts';
+import { INITIAL_SEED } from './seed-data.ts';
+import { generateDynamicQrisPayload } from '../lib/qris.ts';
+
+function toIso(val: Date | string | null | undefined): string {
+  if (!val) return new Date().toISOString();
+  return val instanceof Date ? val.toISOString() : String(val);
+}
+
+function toIsoNullable(val: Date | string | null | undefined): string | null {
+  if (!val) return null;
+  return val instanceof Date ? val.toISOString() : String(val);
+}
+
+interface FallbackStore {
+  users: Array<{
+    id: number;
+    uid: string;
+    email: string;
+    fullName: string;
+    avatarUrl: string;
+    role: string;
+    twoFactorEnabled: boolean;
+    twoFactorSecret: string;
+    preferredLang: string;
+    preferredCurrency: string;
+    createdAt: string;
+  }>;
+  merchants: typeof INITIAL_SEED.merchants;
+  packages: typeof INITIAL_SEED.packages;
+  portfolioItems: typeof INITIAL_SEED.portfolioItems;
+  bookings: typeof INITIAL_SEED.bookings;
+  payments: typeof INITIAL_SEED.payments;
+  reviews: typeof INITIAL_SEED.reviews;
+  notificationsLog: typeof INITIAL_SEED.notificationsLog;
+  platformSettings: typeof INITIAL_SEED.platformSettings;
+  auditLogs: typeof INITIAL_SEED.auditLogs;
+}
+
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const STORE_PATH = path.join(DATA_DIR, 'lensastudio-store.json');
+
+let memoryStore: FallbackStore | null = null;
+
+function loadFallbackStore(): FallbackStore {
+  if (memoryStore) return memoryStore;
+  try {
+    if (fs.existsSync(STORE_PATH)) {
+      const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+      memoryStore = JSON.parse(raw) as FallbackStore;
+      return memoryStore;
+    }
+  } catch {
+    // Initialize fresh fallback store if disk read fails
+  }
+  memoryStore = {
+    users: [],
+    merchants: structuredClone(INITIAL_SEED.merchants),
+    packages: structuredClone(INITIAL_SEED.packages),
+    portfolioItems: structuredClone(INITIAL_SEED.portfolioItems),
+    bookings: structuredClone(INITIAL_SEED.bookings),
+    payments: structuredClone(INITIAL_SEED.payments),
+    reviews: structuredClone(INITIAL_SEED.reviews),
+    notificationsLog: structuredClone(INITIAL_SEED.notificationsLog),
+    platformSettings: structuredClone(INITIAL_SEED.platformSettings),
+    auditLogs: structuredClone(INITIAL_SEED.auditLogs),
+  };
+  saveFallbackStore(memoryStore);
+  return memoryStore;
+}
+
+function saveFallbackStore(store: FallbackStore) {
+  memoryStore = store;
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), 'utf-8');
+  } catch {
+    // Serverless read-only FS fallback keeps state in memoryStore
+  }
+}
+
+let pgUnavailableUntil = 0;
+
+function extractErrorDetails(error: unknown): string {
+  const parts: string[] = [];
+  let cur: any = error;
+  for (let i = 0; i < 4 && cur; i++) {
+    if (cur.code) parts.push(String(cur.code));
+    if (cur.message) parts.push(String(cur.message));
+    if (Array.isArray(cur.errors)) {
+      for (const sub of cur.errors) {
+        if (sub?.code) parts.push(String(sub.code));
+        if (sub?.message) parts.push(String(sub.message));
+      }
+    }
+    cur = cur.cause;
+  }
+  return parts.join(' | ');
+}
+
+async function withPgOrFallback<T>(pgFn: () => Promise<T>, fallbackFn: (store: FallbackStore) => T): Promise<T> {
+  if (Date.now() < pgUnavailableUntil) {
+    return fallbackFn(loadFallbackStore());
+  }
+  try {
+    return await pgFn();
+  } catch (error) {
+    const details = extractErrorDetails(error);
+    if (
+      details.includes('ENOENT') ||
+      details.includes('ECONNREFUSED') ||
+      details.includes('ETIMEDOUT') ||
+      details.includes('ENOTFOUND') ||
+      details.includes('EACCES') ||
+      details.includes('Connection terminated') ||
+      details.includes('does not exist') ||
+      details.includes('42P01') ||
+      details.includes('3D000') ||
+      details.includes('28P01') ||
+      details.includes('PERMISSION_DENIED')
+    ) {
+      pgUnavailableUntil = Date.now() + 30_000;
+      const store = loadFallbackStore();
+      return fallbackFn(store);
+    }
+    throw new Error('Database operation failed. Please try again later.', { cause: error });
+  }
+}
+
+async function ensurePgSeeded() {
+  const existing = await db.select({ id: merchants.id }).from(merchants).limit(1);
+  if (existing.length > 0) return;
+
+  await db.insert(platformSettings).values({
+    tenancyMode: INITIAL_SEED.platformSettings.tenancyMode,
+    primaryMerchantId: INITIAL_SEED.platformSettings.primaryMerchantId,
+    themeMode: INITIAL_SEED.platformSettings.themeMode,
+    activeThemeXml: INITIAL_SEED.platformSettings.activeThemeXml,
+    customCss: INITIAL_SEED.platformSettings.customCss,
+    smtpConfigJson: INITIAL_SEED.platformSettings.smtpConfigJson,
+    whatsappConfigJson: INITIAL_SEED.platformSettings.whatsappConfigJson,
+    storageConfigJson: INITIAL_SEED.platformSettings.storageConfigJson,
+    dbEndpointsJson: INITIAL_SEED.platformSettings.dbEndpointsJson,
+    updatedBy: 'seed',
+  });
+
+  for (const m of INITIAL_SEED.merchants) {
+    await db.insert(merchants).values({
+      ownerUid: m.ownerUid,
+      slug: m.slug,
+      studioName: m.studioName,
+      tagline: m.tagline,
+      bio: m.bio,
+      city: m.city,
+      address: m.address,
+      latitude: m.latitude,
+      longitude: m.longitude,
+      avatarUrl: m.avatarUrl,
+      coverUrl: m.coverUrl,
+      qrisMerchantId: m.qrisMerchantId,
+      qrisMerchantName: m.qrisMerchantName,
+      ratingAvg: m.ratingAvg,
+      reviewCount: m.reviewCount,
+      commissionRateBps: m.commissionRateBps,
+      isActive: m.isActive,
+    }).onConflictDoNothing();
+  }
+
+  for (const p of INITIAL_SEED.packages) {
+    await db.insert(packages).values({
+      merchantId: p.merchantId,
+      title: p.title,
+      category: p.category,
+      description: p.description,
+      durationMinutes: p.durationMinutes,
+      priceIdr: p.priceIdr,
+      priceUsd: p.priceUsd,
+      deliverablesJson: p.deliverablesJson,
+      isFeatured: p.isFeatured,
+    });
+  }
+
+  for (const item of INITIAL_SEED.portfolioItems) {
+    await db.insert(portfolioItems).values({
+      merchantId: item.merchantId,
+      title: item.title,
+      category: item.category,
+      imageUrl: item.imageUrl,
+      aspectRatio: item.aspectRatio,
+      cameraModel: item.cameraModel,
+      lens: item.lens,
+      aperture: item.aperture,
+      shutterSpeed: item.shutterSpeed,
+      iso: item.iso,
+      locationName: item.locationName,
+    });
+  }
+}
+
+export async function upsertUserSession(params: {
+  uid: string;
+  email: string;
+  fullName?: string;
+  avatarUrl?: string;
+}) {
+  return withPgOrFallback(
+    async () => {
+      const existing = await db.select().from(users).where(eq(users.uid, params.uid)).limit(1);
+      const isFirstAdmin = params.email.toLowerCase().includes('nabhanraflipratama');
+      if (existing.length > 0) {
+        const [updated] = await db
+          .update(users)
+          .set({
+            email: params.email,
+            fullName: params.fullName || existing[0].fullName,
+            avatarUrl: params.avatarUrl || existing[0].avatarUrl,
+          })
+          .where(eq(users.uid, params.uid))
+          .returning();
+        return { ...updated, createdAt: toIso(updated.createdAt) };
+      }
+      const [inserted] = await db
+        .insert(users)
+        .values({
+          uid: params.uid,
+          email: params.email,
+          fullName: params.fullName || params.email.split('@')[0],
+          avatarUrl: params.avatarUrl || '',
+          role: isFirstAdmin ? 'admin' : 'customer',
+          preferredLang: 'id',
+          preferredCurrency: 'IDR',
+        })
+        .onConflictDoUpdate({
+          target: users.uid,
+          set: { email: params.email },
+        })
+        .returning();
+      return { ...inserted, createdAt: toIso(inserted.createdAt) };
+    },
+    (store) => {
+      const idx = store.users.findIndex((u) => u.uid === params.uid);
+      if (idx >= 0) {
+        store.users[idx] = {
+          ...store.users[idx],
+          email: params.email,
+          fullName: params.fullName || store.users[idx].fullName,
+          avatarUrl: params.avatarUrl || store.users[idx].avatarUrl,
+        };
+        saveFallbackStore(store);
+        return store.users[idx];
+      }
+      const newUser = {
+        id: store.users.length + 1,
+        uid: params.uid,
+        email: params.email,
+        fullName: params.fullName || params.email.split('@')[0],
+        avatarUrl: params.avatarUrl || '',
+        role: store.users.length === 0 || params.email.toLowerCase().includes('nabhanraflipratama') ? 'admin' : 'customer',
+        twoFactorEnabled: false,
+        twoFactorSecret: '',
+        preferredLang: 'id',
+        preferredCurrency: 'IDR',
+        createdAt: new Date().toISOString(),
+      };
+      store.users.push(newUser);
+      saveFallbackStore(store);
+      return newUser;
+    }
+  );
+}
+
+export async function getUserByUid(uid: string) {
+  return withPgOrFallback(
+    async () => {
+      const rows = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+      return rows[0] ? { ...rows[0], createdAt: toIso(rows[0].createdAt) } : null;
+    },
+    (store) => store.users.find((u) => u.uid === uid) ?? null
+  );
+}
+
+export async function listUsers() {
+  return withPgOrFallback(
+    async () => {
+      const rows = await db.select().from(users).orderBy(desc(users.createdAt));
+      return rows.map((r) => ({ ...r, createdAt: toIso(r.createdAt) }));
+    },
+    (store) => store.users
+  );
+}
+
+export async function updateUserRole(uid: string, role: 'admin' | 'photographer' | 'customer') {
+  return withPgOrFallback(
+    async () => {
+      const [updated] = await db.update(users).set({ role }).where(eq(users.uid, uid)).returning();
+      return updated ? { ...updated, createdAt: toIso(updated.createdAt) } : null;
+    },
+    (store) => {
+      const u = store.users.find((x) => x.uid === uid);
+      if (!u) return null;
+      u.role = role;
+      saveFallbackStore(store);
+      return u;
+    }
+  );
+}
+
+export async function updateUserTwoFactor(uid: string, enabled: boolean, secret: string) {
+  return withPgOrFallback(
+    async () => {
+      const [updated] = await db
+        .update(users)
+        .set({ twoFactorEnabled: enabled, twoFactorSecret: secret })
+        .where(eq(users.uid, uid))
+        .returning();
+      return updated ? { ...updated, createdAt: toIso(updated.createdAt) } : null;
+    },
+    (store) => {
+      const u = store.users.find((x) => x.uid === uid);
+      if (!u) return null;
+      u.twoFactorEnabled = enabled;
+      u.twoFactorSecret = secret;
+      saveFallbackStore(store);
+      return u;
+    }
+  );
+}
+
+export async function getBootstrapData() {
+  return withPgOrFallback(
+    async () => {
+      await ensurePgSeeded();
+      const [
+        allMerchants,
+        allPackages,
+        allPortfolio,
+        allBookings,
+        allPayments,
+        allReviews,
+        allNotifications,
+        settingsRows,
+        allLogs,
+      ] = await Promise.all([
+        db.select().from(merchants),
+        db.select().from(packages),
+        db.select().from(portfolioItems),
+        db.select().from(bookings).orderBy(desc(bookings.createdAt)),
+        db.select().from(payments).orderBy(desc(payments.createdAt)),
+        db.select().from(reviews).orderBy(desc(reviews.createdAt)),
+        db.select().from(notificationsLog).orderBy(desc(notificationsLog.sentAt)),
+        db.select().from(platformSettings).limit(1),
+        db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(50),
+      ]);
+      const rawSettings = settingsRows[0];
+      const normalizedSettings = rawSettings
+        ? {
+            id: rawSettings.id,
+            tenancyMode: rawSettings.tenancyMode,
+            primaryMerchantId: rawSettings.primaryMerchantId,
+            themeMode: rawSettings.themeMode,
+            activeThemeXml: rawSettings.activeThemeXml,
+            customCss: rawSettings.customCss,
+            smtpConfigJson: rawSettings.smtpConfigJson,
+            whatsappConfigJson: rawSettings.whatsappConfigJson,
+            storageConfigJson: rawSettings.storageConfigJson,
+            dbEndpointsJson: rawSettings.dbEndpointsJson,
+            updatedBy: rawSettings.updatedBy,
+          }
+        : INITIAL_SEED.platformSettings;
+      return {
+        merchants: allMerchants.map(({ createdAt: _c, ...rest }) => rest),
+        packages: allPackages.map(({ createdAt: _c, ...rest }) => rest),
+        portfolioItems: allPortfolio.map(({ createdAt: _c, ...rest }) => rest),
+        bookings: allBookings.map(({ createdAt: _c, ...rest }) => rest),
+        payments: allPayments.map((p) => ({
+          id: p.id,
+          bookingId: p.bookingId,
+          merchantId: p.merchantId,
+          gateway: p.gateway,
+          amount: p.amount,
+          currency: p.currency,
+          qrisPayload: p.qrisPayload,
+          status: p.status,
+          externalRef: p.externalRef,
+          paidAt: toIsoNullable(p.paidAt) ?? '',
+        })),
+        reviews: allReviews.map(({ createdAt: _c, ...rest }) => rest),
+        notificationsLog: allNotifications.map((n) => ({
+          ...n,
+          sentAt: toIso(n.sentAt),
+        })),
+        platformSettings: normalizedSettings,
+        auditLogs: allLogs.map((l) => ({
+          ...l,
+          createdAt: toIso(l.createdAt),
+        })),
+      };
+    },
+    (store) => ({
+      merchants: store.merchants,
+      packages: store.packages,
+      portfolioItems: store.portfolioItems,
+      bookings: store.bookings,
+      payments: store.payments,
+      reviews: store.reviews,
+      notificationsLog: store.notificationsLog,
+      platformSettings: store.platformSettings,
+      auditLogs: store.auditLogs,
+    })
+  );
+}
+
+export async function createBookingWithPayment(input: {
+  merchantId: number;
+  customerUid: string;
+  customerName: string;
+  customerEmail: string;
+  customerWhatsapp: string;
+  packageId: number;
+  sessionDate: string;
+  startTime: string;
+  endTime: string;
+  venueName: string;
+  venueLat: number;
+  venueLng: number;
+  currency: 'IDR' | 'USD';
+  gateway: 'qris_gopay' | 'midtrans' | 'xendit' | 'stripe';
+  notes: string;
+}) {
+  const bookingCode = `LNS-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+
+  return withPgOrFallback(
+    async () => {
+      const [merchant] = await db
+        .select()
+        .from(merchants)
+        .where(eq(merchants.id, input.merchantId))
+        .limit(1);
+      const [pkg] = await db
+        .select()
+        .from(packages)
+        .where(eq(packages.id, input.packageId))
+        .limit(1);
+
+      if (!merchant || !pkg) throw new Error('Merchant or package not found');
+
+      const [booking] = await db
+        .insert(bookings)
+        .values({
+          bookingCode,
+          merchantId: input.merchantId,
+          customerUid: input.customerUid,
+          customerName: input.customerName,
+          customerEmail: input.customerEmail,
+          customerWhatsapp: input.customerWhatsapp,
+          packageId: input.packageId,
+          sessionDate: input.sessionDate,
+          startTime: input.startTime,
+          endTime: input.endTime,
+          venueName: input.venueName,
+          venueLat: input.venueLat,
+          venueLng: input.venueLng,
+          status: 'pending_payment',
+          totalAmountIdr: pkg.priceIdr,
+          totalAmountUsd: pkg.priceUsd,
+          currency: input.currency,
+          notes: input.notes,
+        })
+        .returning();
+
+      const qrisPayload =
+        input.gateway === 'qris_gopay' || input.gateway === 'midtrans' || input.gateway === 'xendit'
+          ? generateDynamicQrisPayload({
+              merchantId: merchant.qrisMerchantId,
+              merchantName: merchant.qrisMerchantName,
+              merchantCity: merchant.city,
+              amountIdr: pkg.priceIdr,
+              referenceCode: bookingCode,
+            })
+          : '';
+
+      const [payment] = await db
+        .insert(payments)
+        .values({
+          bookingId: booking.id,
+          merchantId: input.merchantId,
+          gateway: input.gateway,
+          amount: input.currency === 'USD' ? pkg.priceUsd : pkg.priceIdr,
+          currency: input.currency,
+          qrisPayload,
+          status: 'pending',
+          externalRef: `${input.gateway.toUpperCase()}-${bookingCode}`,
+        })
+        .returning();
+
+      const { createdAt: _bc, ...bookingRest } = booking;
+      return {
+        booking: bookingRest,
+        payment: {
+          id: payment.id,
+          bookingId: payment.bookingId,
+          merchantId: payment.merchantId,
+          gateway: payment.gateway,
+          amount: payment.amount,
+          currency: payment.currency,
+          qrisPayload: payment.qrisPayload,
+          status: payment.status,
+          externalRef: payment.externalRef,
+          paidAt: toIsoNullable(payment.paidAt) ?? '',
+        },
+      };
+    },
+    (store) => {
+      const merchant = store.merchants.find((m) => m.id === input.merchantId);
+      const pkg = store.packages.find((p) => p.id === input.packageId);
+      if (!merchant || !pkg) throw new Error('Merchant or package not found');
+
+      const newBooking = {
+        id: store.bookings.length ? Math.max(...store.bookings.map((b) => b.id)) + 1 : 1,
+        bookingCode,
+        merchantId: input.merchantId,
+        customerUid: input.customerUid,
+        customerName: input.customerName,
+        customerEmail: input.customerEmail,
+        customerWhatsapp: input.customerWhatsapp,
+        packageId: input.packageId,
+        sessionDate: input.sessionDate,
+        startTime: input.startTime,
+        endTime: input.endTime,
+        venueName: input.venueName,
+        venueLat: input.venueLat,
+        venueLng: input.venueLng,
+        status: 'pending_payment',
+        totalAmountIdr: pkg.priceIdr,
+        totalAmountUsd: pkg.priceUsd,
+        currency: input.currency,
+        googleCalendarEventId: '',
+        deliveryDriveUrl: '',
+        notes: input.notes,
+      };
+      store.bookings.unshift(newBooking);
+
+      const qrisPayload =
+        input.gateway === 'qris_gopay' || input.gateway === 'midtrans' || input.gateway === 'xendit'
+          ? generateDynamicQrisPayload({
+              merchantId: merchant.qrisMerchantId,
+              merchantName: merchant.qrisMerchantName,
+              merchantCity: merchant.city,
+              amountIdr: pkg.priceIdr,
+              referenceCode: bookingCode,
+            })
+          : '';
+
+      const newPayment = {
+        id: store.payments.length ? Math.max(...store.payments.map((p) => p.id)) + 1 : 1,
+        bookingId: newBooking.id,
+        merchantId: input.merchantId,
+        gateway: input.gateway,
+        amount: input.currency === 'USD' ? pkg.priceUsd : pkg.priceIdr,
+        currency: input.currency,
+        qrisPayload,
+        status: 'pending',
+        externalRef: `${input.gateway.toUpperCase()}-${bookingCode}`,
+        paidAt: '',
+      };
+      store.payments.unshift(newPayment);
+      saveFallbackStore(store);
+      return { booking: newBooking, payment: newPayment };
+    }
+  );
+}
+
+export async function confirmPaymentAndNotify(paymentId: number, externalRef?: string) {
+  return withPgOrFallback(
+    async () => {
+      const now = new Date();
+      const [payment] = await db
+        .update(payments)
+        .set({ status: 'paid', paidAt: now, ...(externalRef ? { externalRef } : {}) })
+        .where(eq(payments.id, paymentId))
+        .returning();
+      if (!payment) return null;
+
+      const [booking] = await db
+        .update(bookings)
+        .set({ status: 'confirmed' })
+        .where(eq(bookings.id, payment.bookingId))
+        .returning();
+
+      if (booking) {
+        await db.insert(notificationsLog).values([
+          {
+            bookingId: booking.id,
+            channel: 'whatsapp',
+            recipient: booking.customerWhatsapp || booking.customerEmail,
+            templateKey: `payment_confirmed_${payment.gateway}`,
+            messagePreview: `Pembayaran ${booking.bookingCode} (${payment.gateway.toUpperCase()}) berhasil. Sesi pada ${booking.sessionDate} ${booking.startTime} telah dikonfirmasi.`,
+            status: 'sent',
+          },
+          {
+            bookingId: booking.id,
+            channel: 'email',
+            recipient: booking.customerEmail,
+            templateKey: 'booking_invoice_receipt',
+            messagePreview: `Invoice & jadwal sesi ${booking.bookingCode} di ${booking.venueName} telah dikirim.`,
+            status: 'sent',
+          },
+        ]);
+      }
+
+      const normalizedPayment = {
+        id: payment.id,
+        bookingId: payment.bookingId,
+        merchantId: payment.merchantId,
+        gateway: payment.gateway,
+        amount: payment.amount,
+        currency: payment.currency,
+        qrisPayload: payment.qrisPayload,
+        status: payment.status,
+        externalRef: payment.externalRef,
+        paidAt: toIsoNullable(payment.paidAt) ?? '',
+      };
+      const normalizedBooking = booking
+        ? (({ createdAt: _bc, ...rest }) => rest)(booking)
+        : undefined;
+      return { payment: normalizedPayment, booking: normalizedBooking };
+    },
+    (store) => {
+      const payment = store.payments.find((p) => p.id === paymentId);
+      if (!payment) return null;
+      payment.status = 'paid';
+      payment.paidAt = new Date().toISOString();
+      if (externalRef) payment.externalRef = externalRef;
+
+      const booking = store.bookings.find((b) => b.id === payment.bookingId);
+      if (booking) {
+        booking.status = 'confirmed';
+        const nextNotifId = store.notificationsLog.length
+          ? Math.max(...store.notificationsLog.map((n) => n.id)) + 1
+          : 1;
+        store.notificationsLog.unshift(
+          {
+            id: nextNotifId,
+            bookingId: booking.id,
+            channel: 'whatsapp',
+            recipient: booking.customerWhatsapp || booking.customerEmail,
+            templateKey: `payment_confirmed_${payment.gateway}`,
+            messagePreview: `Pembayaran ${booking.bookingCode} (${payment.gateway.toUpperCase()}) berhasil. Sesi pada ${booking.sessionDate} ${booking.startTime} telah dikonfirmasi.`,
+            status: 'sent',
+            sentAt: new Date().toISOString(),
+          },
+          {
+            id: nextNotifId + 1,
+            bookingId: booking.id,
+            channel: 'email',
+            recipient: booking.customerEmail,
+            templateKey: 'booking_invoice_receipt',
+            messagePreview: `Invoice & jadwal sesi ${booking.bookingCode} di ${booking.venueName} telah dikirim.`,
+            status: 'sent',
+            sentAt: new Date().toISOString(),
+          }
+        );
+      }
+      saveFallbackStore(store);
+      return { payment, booking };
+    }
+  );
+}
+
+export async function updateBookingStatusAndDelivery(
+  bookingId: number,
+  updates: { status?: string; deliveryDriveUrl?: string; googleCalendarEventId?: string }
+) {
+  return withPgOrFallback(
+    async () => {
+      const [updated] = await db
+        .update(bookings)
+        .set(updates)
+        .where(eq(bookings.id, bookingId))
+        .returning();
+      return updated ? (({ createdAt: _c, ...rest }) => rest)(updated) : null;
+    },
+    (store) => {
+      const booking = store.bookings.find((b) => b.id === bookingId);
+      if (!booking) return null;
+      Object.assign(booking, updates);
+      saveFallbackStore(store);
+      return booking;
+    }
+  );
+}
+
+export async function createPackageItem(input: {
+  merchantId: number;
+  title: string;
+  category: string;
+  description: string;
+  durationMinutes: number;
+  priceIdr: number;
+  priceUsd: number;
+  deliverables: string[];
+}) {
+  return withPgOrFallback(
+    async () => {
+      const [inserted] = await db
+        .insert(packages)
+        .values({
+          merchantId: input.merchantId,
+          title: input.title,
+          category: input.category,
+          description: input.description,
+          durationMinutes: input.durationMinutes,
+          priceIdr: input.priceIdr,
+          priceUsd: input.priceUsd,
+          deliverablesJson: JSON.stringify(input.deliverables),
+          isFeatured: false,
+        })
+        .returning();
+      const { createdAt: _c, ...rest } = inserted;
+      return rest;
+    },
+    (store) => {
+      const pkg = {
+        id: store.packages.length ? Math.max(...store.packages.map((p) => p.id)) + 1 : 1,
+        merchantId: input.merchantId,
+        title: input.title,
+        category: input.category,
+        description: input.description,
+        durationMinutes: input.durationMinutes,
+        priceIdr: input.priceIdr,
+        priceUsd: input.priceUsd,
+        deliverablesJson: JSON.stringify(input.deliverables),
+        isFeatured: false,
+      };
+      store.packages.push(pkg);
+      saveFallbackStore(store);
+      return pkg;
+    }
+  );
+}
+
+export async function createPortfolioEntry(input: {
+  merchantId: number;
+  title: string;
+  category: string;
+  imageUrl: string;
+  aspectRatio: string;
+  cameraModel: string;
+  lens: string;
+  aperture: string;
+  shutterSpeed: string;
+  iso: string;
+  locationName: string;
+}) {
+  return withPgOrFallback(
+    async () => {
+      const [inserted] = await db.insert(portfolioItems).values(input).returning();
+      const { createdAt: _c, ...rest } = inserted;
+      return rest;
+    },
+    (store) => {
+      const item = {
+        id: store.portfolioItems.length
+          ? Math.max(...store.portfolioItems.map((i) => i.id)) + 1
+          : 1,
+        ...input,
+      };
+      store.portfolioItems.unshift(item);
+      saveFallbackStore(store);
+      return item;
+    }
+  );
+}
+
+export async function createCustomerReview(input: {
+  bookingId: number;
+  merchantId: number;
+  customerUid: string;
+  customerName: string;
+  rating: number;
+  comment: string;
+}) {
+  return withPgOrFallback(
+    async () => {
+      const [review] = await db
+        .insert(reviews)
+        .values({ ...input, verifiedSession: true })
+        .returning();
+      const merchantReviews = await db
+        .select()
+        .from(reviews)
+        .where(eq(reviews.merchantId, input.merchantId));
+      const avg =
+        merchantReviews.reduce((acc, r) => acc + r.rating, 0) / Math.max(1, merchantReviews.length);
+      await db
+        .update(merchants)
+        .set({ ratingAvg: Number(avg.toFixed(1)), reviewCount: merchantReviews.length })
+        .where(eq(merchants.id, input.merchantId));
+      const { createdAt: _c, ...rest } = review;
+      return rest;
+    },
+    (store) => {
+      const review = {
+        id: store.reviews.length ? Math.max(...store.reviews.map((r) => r.id)) + 1 : 1,
+        ...input,
+        verifiedSession: true,
+      };
+      store.reviews.unshift(review);
+      const merchantReviews = store.reviews.filter((r) => r.merchantId === input.merchantId);
+      const merchant = store.merchants.find((m) => m.id === input.merchantId);
+      if (merchant) {
+        const avg =
+          merchantReviews.reduce((acc, r) => acc + r.rating, 0) / Math.max(1, merchantReviews.length);
+        merchant.ratingAvg = Number(avg.toFixed(1));
+        merchant.reviewCount = merchantReviews.length;
+      }
+      saveFallbackStore(store);
+      return review;
+    }
+  );
+}
+
+export async function updatePlatformSettings(
+  updates: Partial<{
+    tenancyMode: string;
+    primaryMerchantId: number;
+    themeMode: string;
+    activeThemeXml: string;
+    customCss: string;
+    smtpConfigJson: string;
+    whatsappConfigJson: string;
+    storageConfigJson: string;
+    dbEndpointsJson: string;
+    updatedBy: string;
+  }>
+) {
+  return withPgOrFallback(
+    async () => {
+      const rows = await db.select().from(platformSettings).limit(1);
+      if (rows.length === 0) {
+        const [inserted] = await db
+          .insert(platformSettings)
+          .values({
+            ...INITIAL_SEED.platformSettings,
+            ...updates,
+          })
+          .returning();
+        const { updatedAt: _u, ...rest } = inserted;
+        return rest;
+      }
+      const [updated] = await db
+        .update(platformSettings)
+        .set({ ...updates, updatedAt: new Date() })
+        .where(eq(platformSettings.id, rows[0].id))
+        .returning();
+      const { updatedAt: _u, ...rest } = updated;
+      return rest;
+    },
+    (store) => {
+      store.platformSettings = {
+        ...store.platformSettings,
+        ...updates,
+      };
+      saveFallbackStore(store);
+      return store.platformSettings;
+    }
+  );
+}
+
+export async function appendAuditLog(entry: {
+  actorUid: string;
+  actorEmail: string;
+  actorRole: string;
+  action: string;
+  resourceType: string;
+  resourceId?: string;
+  metadata?: Record<string, unknown>;
+  ipAddress?: string;
+}) {
+  return withPgOrFallback(
+    async () => {
+      const [inserted] = await db
+        .insert(auditLogs)
+        .values({
+          actorUid: entry.actorUid,
+          actorEmail: entry.actorEmail,
+          actorRole: entry.actorRole,
+          action: entry.action,
+          resourceType: entry.resourceType,
+          resourceId: entry.resourceId ?? '',
+          metadataJson: JSON.stringify(entry.metadata ?? {}),
+          ipAddress: entry.ipAddress ?? '127.0.0.1',
+        })
+        .returning();
+      return { ...inserted, createdAt: toIso(inserted.createdAt) };
+    },
+    (store) => {
+      const log = {
+        id: store.auditLogs.length ? Math.max(...store.auditLogs.map((l) => l.id)) + 1 : 1,
+        actorUid: entry.actorUid,
+        actorEmail: entry.actorEmail,
+        actorRole: entry.actorRole,
+        action: entry.action,
+        resourceType: entry.resourceType,
+        resourceId: entry.resourceId ?? '',
+        metadataJson: JSON.stringify(entry.metadata ?? {}),
+        ipAddress: entry.ipAddress ?? '127.0.0.1',
+        createdAt: new Date().toISOString(),
+      };
+      store.auditLogs.unshift(log);
+      saveFallbackStore(store);
+      return log;
+    }
+  );
+}
+
+export async function logNotification(entry: {
+  bookingId?: number;
+  channel: 'whatsapp' | 'email' | 'google_chat';
+  recipient: string;
+  templateKey: string;
+  messagePreview: string;
+  status: string;
+}) {
+  return withPgOrFallback(
+    async () => {
+      const [inserted] = await db.insert(notificationsLog).values(entry).returning();
+      return {
+        ...inserted,
+        bookingId: inserted.bookingId ?? 0,
+        sentAt: toIso(inserted.sentAt),
+      };
+    },
+    (store) => {
+      const notif = {
+        id: store.notificationsLog.length
+          ? Math.max(...store.notificationsLog.map((n) => n.id)) + 1
+          : 1,
+        bookingId: entry.bookingId ?? 0,
+        channel: entry.channel,
+        recipient: entry.recipient,
+        templateKey: entry.templateKey,
+        messagePreview: entry.messagePreview,
+        status: entry.status,
+        sentAt: new Date().toISOString(),
+      };
+      store.notificationsLog.unshift(notif);
+      saveFallbackStore(store);
+      return notif;
+    }
+  );
+}

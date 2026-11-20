@@ -1,0 +1,716 @@
+import React from 'react';
+import {
+  AppCurrency,
+  AppLanguage,
+  Booking,
+  Merchant,
+  PackageItem,
+  Payment,
+  PaymentGateway,
+  TenancyMode,
+  UserProfile,
+} from '../types/platform.ts';
+import { formatCurrency, TRANSLATIONS } from '../i18n/translations.ts';
+import { checkCalendarFreeBusy, createShootCalendarEvent } from '../lib/workspace-client.ts';
+import { getWorkspaceAccessToken } from '../lib/firebase.ts';
+import { Calendar, CheckCircle2, ExternalLink, MapPin, QrCode, Search, X } from 'lucide-react';
+
+interface BookingCheckoutModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  merchants: Merchant[];
+  packages: PackageItem[];
+  bookings: Booking[];
+  tenancyMode: TenancyMode;
+  primaryMerchantId: number;
+  initialMerchantId?: number | null;
+  initialPackageId?: number | null;
+  language: AppLanguage;
+  currency: AppCurrency;
+  user: UserProfile | null;
+  onRefreshData: () => Promise<void>;
+}
+
+interface GroundedVenue {
+  title: string;
+  uri: string;
+  snippets: string[];
+}
+
+export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
+  isOpen,
+  onClose,
+  merchants,
+  packages,
+  bookings,
+  tenancyMode,
+  primaryMerchantId,
+  initialMerchantId,
+  initialPackageId,
+  language,
+  currency,
+  user,
+  onRefreshData,
+}) => {
+  const t = TRANSLATIONS[language].booking;
+
+  const availableMerchants =
+    tenancyMode === 'single_merchant'
+      ? merchants.filter((m) => m.id === primaryMerchantId)
+      : merchants;
+
+  const [merchantId, setMerchantId] = React.useState<number>(
+    initialMerchantId || availableMerchants[0]?.id || 1
+  );
+  const merchantPackages = packages.filter((p) => p.merchantId === merchantId);
+  const [packageId, setPackageId] = React.useState<number>(
+    initialPackageId || merchantPackages[0]?.id || 1
+  );
+
+  const [sessionDate, setSessionDate] = React.useState('2026-12-20');
+  const [startTime, setStartTime] = React.useState('09:00');
+  const [venueName, setVenueName] = React.useState('');
+  const [venueQuery, setVenueQuery] = React.useState('');
+  const [venueResults, setVenueResults] = React.useState<GroundedVenue[]>([]);
+  const [venueSummary, setVenueSummary] = React.useState('');
+  const [scouting, setScouting] = React.useState(false);
+
+  const [customerName, setCustomerName] = React.useState(user?.fullName || '');
+  const [customerEmail, setCustomerEmail] = React.useState(user?.email || '');
+  const [customerWhatsapp, setCustomerWhatsapp] = React.useState('+62812');
+  const [notes, setNotes] = React.useState('');
+  const [gateway, setGateway] = React.useState<PaymentGateway>('qris_gopay');
+
+  const [submitting, setSubmitting] = React.useState(false);
+  const [errorMsg, setErrorMsg] = React.useState('');
+  const [calendarBusySlots, setCalendarBusySlots] = React.useState<Array<{ start: string; end: string }>>([]);
+  const [checkingCal, setCheckingCal] = React.useState(false);
+
+  const [createdOrder, setCreatedOrder] = React.useState<{
+    booking: Booking;
+    payment: Payment;
+    qrDataUrl: string;
+  } | null>(null);
+  const [settled, setSettled] = React.useState(false);
+  const [confirmingPay, setConfirmingPay] = React.useState(false);
+  const [calendarConfirmOpen, setCalendarConfirmOpen] = React.useState(false);
+  const [calendarSyncedLink, setCalendarSyncedLink] = React.useState('');
+
+  React.useEffect(() => {
+    if (initialMerchantId) setMerchantId(initialMerchantId);
+  }, [initialMerchantId]);
+
+  React.useEffect(() => {
+    if (initialPackageId) {
+      setPackageId(initialPackageId);
+    } else {
+      const firstPkg = packages.find((p) => p.merchantId === merchantId);
+      if (firstPkg) setPackageId(firstPkg.id);
+    }
+  }, [merchantId, initialPackageId, packages]);
+
+  React.useEffect(() => {
+    if (user) {
+      if (!customerName) setCustomerName(user.fullName);
+      if (!customerEmail) setCustomerEmail(user.email);
+    }
+  }, [user, customerName, customerEmail]);
+
+  if (!isOpen) return null;
+
+  const selectedPkg = packages.find((p) => p.id === packageId) || merchantPackages[0];
+  const selectedMerchant = merchants.find((m) => m.id === merchantId) || availableMerchants[0];
+
+  const timeSlots = ['07:00', '09:00', '13:00', '16:00'];
+
+  const isSlotBooked = (slot: string) =>
+    bookings.some(
+      (b) =>
+        b.merchantId === merchantId &&
+        b.sessionDate === sessionDate &&
+        b.startTime === slot &&
+        b.status !== 'cancelled'
+    );
+
+  const handleCheckGoogleCalendar = async () => {
+    setCheckingCal(true);
+    setErrorMsg('');
+    try {
+      const busy = await checkCalendarFreeBusy(sessionDate);
+      setCalendarBusySlots(busy);
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Could not query Google Calendar availability');
+    } finally {
+      setCheckingCal(false);
+    }
+  };
+
+  const handleScoutVenues = async () => {
+    if (!venueQuery.trim()) return;
+    setScouting(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/ai/venue-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: venueQuery,
+          latitude: selectedMerchant?.latitude,
+          longitude: selectedMerchant?.longitude,
+          language,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Venue search failed');
+      setVenueResults(data.places || []);
+      setVenueSummary(data.text || '');
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Maps Grounding unavailable');
+    } finally {
+      setScouting(false);
+    }
+  };
+
+  const handleSubmitBooking = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedPkg) return;
+    setSubmitting(true);
+    setErrorMsg('');
+    try {
+      const startHour = Number(startTime.split(':')[0]);
+      const durHours = Math.max(1, Math.round(selectedPkg.durationMinutes / 60));
+      const endTime = `${String((startHour + durHours) % 24).padStart(2, '0')}:00`;
+
+      const res = await fetch('/api/bookings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          merchantId,
+          packageId: selectedPkg.id,
+          sessionDate,
+          startTime,
+          endTime,
+          venueName: venueName || selectedMerchant?.address || 'Studio Location',
+          venueLat: selectedMerchant?.latitude ?? -6.2088,
+          venueLng: selectedMerchant?.longitude ?? 106.8456,
+          customerName,
+          customerEmail,
+          customerWhatsapp,
+          notes,
+          currency: gateway === 'stripe' ? 'USD' : currency,
+          gateway,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to create booking');
+      setCreatedOrder({
+        booking: data.booking,
+        payment: data.payment,
+        qrDataUrl: data.qrDataUrl || '',
+      });
+      await onRefreshData();
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Booking submission error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleConfirmPayment = async () => {
+    if (!createdOrder) return;
+    setConfirmingPay(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(`/api/payments/${createdOrder.payment.id}/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ externalRef: `SETTLED-${Date.now()}` }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Payment confirmation failed');
+      setSettled(true);
+      await onRefreshData();
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Failed to confirm payment');
+    } finally {
+      setConfirmingPay(false);
+    }
+  };
+
+  const handleSyncToGoogleCalendar = async () => {
+    if (!createdOrder) return;
+    setErrorMsg('');
+    try {
+      const evt = await createShootCalendarEvent({
+        summary: `${selectedMerchant?.studioName || 'LensaStudio'} — ${selectedPkg?.title || 'Photo Session'} (${createdOrder.booking.bookingCode})`,
+        location: createdOrder.booking.venueName,
+        description: `Booking ${createdOrder.booking.bookingCode} · Client: ${createdOrder.booking.customerName} (${createdOrder.booking.customerWhatsapp})`,
+        sessionDate: createdOrder.booking.sessionDate,
+        startTime: createdOrder.booking.startTime,
+        endTime: createdOrder.booking.endTime,
+        attendeeEmail: createdOrder.booking.customerEmail,
+      });
+      setCalendarSyncedLink(evt.htmlLink);
+      setCalendarConfirmOpen(false);
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Calendar sync failed');
+      setCalendarConfirmOpen(false);
+    }
+  };
+
+  const resetAndClose = () => {
+    setCreatedOrder(null);
+    setSettled(false);
+    setCalendarSyncedLink('');
+    setErrorMsg('');
+    onClose();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="w-full max-w-2xl rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] p-6 md:p-8 my-8 max-h-[90vh] overflow-y-auto">
+        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-4 mb-6">
+          <h2 className="font-editorial text-2xl font-semibold">{t.title}</h2>
+          <button
+            type="button"
+            aria-label="Close modal"
+            onClick={resetAndClose}
+            className="h-9 w-9 flex items-center justify-center rounded-lg border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {errorMsg && (
+          <div className="mb-4 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-xs text-red-700 dark:text-red-300">
+            {errorMsg}
+          </div>
+        )}
+
+        {!createdOrder ? (
+          <form onSubmit={handleSubmitBooking} className="space-y-5 text-sm">
+            {/* Studio & Package */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-muted)] mb-1.5">
+                  {t.selectStudio}
+                </label>
+                <select
+                  value={merchantId}
+                  onChange={(e) => setMerchantId(Number(e.target.value))}
+                  disabled={tenancyMode === 'single_merchant'}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm"
+                >
+                  {availableMerchants.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.studioName} ({m.city})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-muted)] mb-1.5">
+                  {t.selectPackage}
+                </label>
+                <select
+                  value={packageId}
+                  onChange={(e) => setPackageId(Number(e.target.value))}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm"
+                >
+                  {merchantPackages.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title} — {formatCurrency(p.priceIdr, p.priceUsd, currency)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Date & Time Slots */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-medium text-[var(--text-muted)]">
+                    {t.dateLabel}
+                  </label>
+                  {getWorkspaceAccessToken() && (
+                    <button
+                      type="button"
+                      onClick={handleCheckGoogleCalendar}
+                      disabled={checkingCal}
+                      className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                    >
+                      {checkingCal ? 'Checking...' : 'Check Google Calendar'}
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="date"
+                  required
+                  value={sessionDate}
+                  onChange={(e) => setSessionDate(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm font-mono-tabular"
+                />
+                {calendarBusySlots.length > 0 && (
+                  <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                    {calendarBusySlots.length} busy block(s) found on your Google Calendar for this day.
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-muted)] mb-1.5">
+                  {t.timeLabel}
+                </label>
+                <div className="grid grid-cols-4 gap-2">
+                  {timeSlots.map((slot) => {
+                    const booked = isSlotBooked(slot);
+                    return (
+                      <button
+                        key={slot}
+                        type="button"
+                        disabled={booked}
+                        onClick={() => setStartTime(slot)}
+                        className={`py-2 rounded-lg border text-xs font-mono-tabular transition-colors cursor-pointer ${
+                          booked
+                            ? 'opacity-40 cursor-not-allowed border-[var(--border-hairline)] line-through'
+                            : startTime === slot
+                              ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold'
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:border-[var(--text-primary)]'
+                        }`}
+                      >
+                        {slot}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Venue + Maps Grounding */}
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-muted)] mb-1.5">
+                {t.venueLabel}
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  required
+                  placeholder={t.venuePlaceholder}
+                  value={venueName}
+                  onChange={(e) => setVenueName(e.target.value)}
+                  className="flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="mt-2.5 flex gap-2">
+                <input
+                  type="text"
+                  placeholder={
+                    language === 'id'
+                      ? 'Cari inspirasi lokasi nyata (mis. taman heritage Jakarta, resort Ubud)...'
+                      : 'Scout real venues via Google Maps Grounding (e.g. heritage courtyard Ubud)...'
+                  }
+                  value={venueQuery}
+                  onChange={(e) => setVenueQuery(e.target.value)}
+                  className="flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={handleScoutVenues}
+                  disabled={scouting}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-subtle)] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>{scouting ? '...' : t.scoutVenue}</span>
+                </button>
+              </div>
+
+              {(venueResults.length > 0 || venueSummary) && (
+                <div className="mt-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 text-xs space-y-2">
+                  {venueSummary && (
+                    <p className="text-[var(--text-muted)] leading-relaxed">{venueSummary}</p>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {venueResults.map((place, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setVenueName(place.title)}
+                          className="flex items-center gap-1.5 text-left font-medium text-[var(--text-primary)] hover:underline truncate cursor-pointer"
+                        >
+                          <MapPin className="w-3.5 h-3.5 shrink-0 text-[var(--accent-primary)]" />
+                          <span className="truncate">{place.title}</span>
+                        </button>
+                        <a
+                          href={place.uri}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+                          title="Open in Google Maps"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Client Details */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-muted)] mb-1.5">
+                  {t.nameLabel}
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-muted)] mb-1.5">
+                  {t.emailLabel}
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={customerEmail}
+                  onChange={(e) => setCustomerEmail(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-muted)] mb-1.5">
+                  {t.whatsappLabel}
+                </label>
+                <input
+                  type="tel"
+                  required
+                  value={customerWhatsapp}
+                  onChange={(e) => setCustomerWhatsapp(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm font-mono-tabular"
+                />
+              </div>
+            </div>
+
+            {/* Payment Gateway */}
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-muted)] mb-1.5">
+                {t.paymentMethod}
+              </label>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {(
+                  [
+                    { id: 'qris_gopay', label: 'QRIS GoPay (ID)' },
+                    { id: 'midtrans', label: 'Midtrans VA' },
+                    { id: 'xendit', label: 'Xendit VA' },
+                    { id: 'stripe', label: 'Stripe Card (USD)' },
+                  ] as const
+                ).map((gw) => (
+                  <button
+                    key={gw.id}
+                    type="button"
+                    onClick={() => setGateway(gw.id)}
+                    className={`px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                      gateway === gw.id
+                        ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-foreground)]'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {gw.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-muted)] mb-1.5">
+                {t.notesLabel}
+              </label>
+              <textarea
+                rows={2}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-4">
+              <div>
+                <span className="text-xs text-[var(--text-muted)]">Total</span>
+                <div className="font-mono-tabular text-lg font-semibold">
+                  {selectedPkg
+                    ? formatCurrency(
+                        selectedPkg.priceIdr,
+                        selectedPkg.priceUsd,
+                        gateway === 'stripe' ? 'USD' : currency
+                      )
+                    : '-'}
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 transition-opacity cursor-pointer"
+              >
+                {submitting ? 'Processing...' : t.submitBooking}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="space-y-6">
+            <div className="flex flex-col md:flex-row items-center gap-6 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-6">
+              {createdOrder.qrDataUrl ? (
+                <div className="shrink-0 rounded-lg bg-white p-3 border border-neutral-200">
+                  <img
+                    src={createdOrder.qrDataUrl}
+                    alt="QRIS GoPay Dynamic QR"
+                    className="h-44 w-44 object-contain"
+                  />
+                </div>
+              ) : (
+                <div className="flex h-44 w-44 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+                  <QrCode className="w-12 h-12 text-[var(--text-muted)]" />
+                </div>
+              )}
+
+              <div className="space-y-2 text-sm flex-1">
+                <div className="font-mono-tabular text-xs text-[var(--text-muted)]">
+                  {createdOrder.booking.bookingCode} · {createdOrder.payment.gateway.toUpperCase()}
+                </div>
+                <div className="font-mono-tabular text-2xl font-bold">
+                  {formatCurrency(
+                    createdOrder.booking.totalAmountIdr,
+                    createdOrder.booking.totalAmountUsd,
+                    createdOrder.payment.currency
+                  )}
+                </div>
+                <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+                  {t.qrisInstruction}
+                </p>
+                {createdOrder.payment.qrisPayload && (
+                  <details className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                    <summary className="cursor-pointer hover:text-[var(--text-primary)]">
+                      EMVCo QRIS Payload
+                    </summary>
+                    <p className="mt-1 break-all bg-[var(--bg-surface)] p-2 rounded border border-[var(--border-hairline)]">
+                      {createdOrder.payment.qrisPayload}
+                    </p>
+                  </details>
+                )}
+              </div>
+            </div>
+
+            {settled ? (
+              <div className="space-y-4">
+                <div className="flex items-start gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-medium">{t.paymentSuccess}</p>
+                    <p className="text-xs opacity-80 mt-1">
+                      WhatsApp &rarr; {createdOrder.booking.customerWhatsapp} · Email &rarr;{' '}
+                      {createdOrder.booking.customerEmail}
+                    </p>
+                  </div>
+                </div>
+
+                {getWorkspaceAccessToken() && !calendarSyncedLink && (
+                  <button
+                    type="button"
+                    onClick={() => setCalendarConfirmOpen(true)}
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    <Calendar className="w-4 h-4" />
+                    <span>
+                      {language === 'id'
+                        ? 'Sinkronkan ke Google Calendar'
+                        : 'Sync Event to Google Calendar'}
+                    </span>
+                  </button>
+                )}
+
+                {calendarSyncedLink && (
+                  <a
+                    href={calendarSyncedLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent-primary)] hover:underline"
+                  >
+                    <span>Google Calendar Event Created</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+
+                {calendarConfirmOpen && (
+                  <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 text-xs space-y-3">
+                    <p className="font-medium text-[var(--text-primary)]">
+                      Confirm adding shoot &ldquo;{createdOrder.booking.bookingCode}&rdquo; on{' '}
+                      {createdOrder.booking.sessionDate} ({createdOrder.booking.startTime}) to your
+                      primary Google Calendar?
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={handleSyncToGoogleCalendar}
+                        className="px-3 py-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer"
+                      >
+                        Confirm Create Event
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCalendarConfirmOpen(false)}
+                        className="px-3 py-1.5 rounded-md border border-[var(--border-hairline)] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={resetAndClose}
+                    className="px-4 py-2 rounded-lg bg-[var(--text-primary)] text-[var(--bg-canvas)] text-xs font-semibold cursor-pointer"
+                  >
+                    {language === 'id' ? 'Selesai' : 'Done'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={resetAndClose}
+                  className="px-4 py-2 rounded-lg border border-[var(--border-hairline)] text-xs cursor-pointer"
+                >
+                  {language === 'id' ? 'Bayar Nanti' : 'Pay Later'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmPayment}
+                  disabled={confirmingPay}
+                  className="px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer"
+                >
+                  {confirmingPay ? 'Verifying...' : t.confirmPayment}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

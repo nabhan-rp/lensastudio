@@ -1,0 +1,6 @@
+{
+  "name": "LensaStudio",
+  "description": "Bilingual multi-merchant & single-studio photography booking marketplace with QRIS GoPay & Stripe payments, Google Calendar & Drive sync, 2FA Google SSO, AI concierge, and multi-theme customization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
