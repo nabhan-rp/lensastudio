@@ -30,6 +30,17 @@ const DEFAULT_WA_CONFIG: WhatsappGatewayConfig = {
     'Halo {{customerName}}, pembayaran QRIS {{bookingCode}} sebesar {{amount}} telah diterima (PAID). Jadwal sesi: {{sessionDate}} di {{venueName}}.',
   messageTemplateReady:
     'Halo {{customerName}}, galeri foto {{bookingCode}} sudah siap di Google Drive & CDN: {{deliveryUrl}}',
+  waba_official: {
+    graphApiVersion: 'v21.0',
+    phoneNumberId: '',
+    wabaId: '',
+    accessToken: '',
+    verifyToken: 'lensa-waba-verify-token',
+    appSecret: '',
+    useTemplate: false,
+    templateName: 'booking_paid_receipt',
+    templateLanguage: 'id',
+  },
   fonnte: { endpointUrl: 'https://api.fonnte.com/send', deviceToken: '', countryCode: '62' },
   wablas: {
     endpointUrl: 'https://pati.wablas.com/api/v2/send-message',
@@ -58,6 +69,7 @@ function parseWaUiConfig(raw?: string): WhatsappGatewayConfig {
     return {
       ...DEFAULT_WA_CONFIG,
       ...p,
+      waba_official: { ...DEFAULT_WA_CONFIG.waba_official, ...(p.waba_official || {}) },
       fonnte: { ...DEFAULT_WA_CONFIG.fonnte, ...(p.fonnte || {}) },
       wablas: { ...DEFAULT_WA_CONFIG.wablas, ...(p.wablas || {}) },
       starsender: { ...DEFAULT_WA_CONFIG.starsender, ...(p.starsender || {}) },
@@ -223,6 +235,7 @@ export const WhatsappGatewayPanel: React.FC<WhatsappGatewayPanelProps> = ({
   };
 
   const providers: Array<{ id: WhatsappProviderId; label: string; mode: string }> = [
+    { id: 'waba_official', label: 'Meta WABA Official', mode: 'Cloud Graph API v21.0' },
     { id: 'fonnte', label: 'Fonnte Cloud', mode: 'api.fonnte.com' },
     { id: 'wablas', label: 'Wablas Gateway', mode: 'REST v2 Multi-Region' },
     { id: 'starsender', label: 'Starsender', mode: 'starsender.online API' },
@@ -255,7 +268,7 @@ export const WhatsappGatewayPanel: React.FC<WhatsappGatewayPanelProps> = ({
             </span>
           </div>
           <p className="text-[var(--text-muted)]">
-            Supports Fonnte, Wablas, Starsender, plus self-hosted Baileys & Zapo (`zapo-js`) containers with heartbeat webhooks.
+            Supports Official Meta WABA Cloud API alongside Fonnte, Wablas, Starsender, and self-hosted Baileys &amp; Zapo (`zapo-js`) containers.
           </p>
         </div>
 
@@ -264,7 +277,7 @@ export const WhatsappGatewayPanel: React.FC<WhatsappGatewayPanelProps> = ({
             type="button"
             onClick={handleProbeNode}
             disabled={probing}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Activity className="w-3.5 h-3.5" />
             <span>{probing ? 'Probing...' : 'Probe Node'}</span>
@@ -273,7 +286,7 @@ export const WhatsappGatewayPanel: React.FC<WhatsappGatewayPanelProps> = ({
             type="button"
             onClick={handleSave}
             disabled={saving}
-            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Save className="w-3.5 h-3.5" />
             <span>{saving ? 'Saving...' : 'Save WhatsApp Gateway'}</span>
@@ -281,8 +294,8 @@ export const WhatsappGatewayPanel: React.FC<WhatsappGatewayPanelProps> = ({
         </div>
       </div>
 
-      {/* 5-Gateway Switcher */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+      {/* 6-Gateway Switcher */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
         {providers.map((p) => {
           const active = cfg.activeProvider === p.id;
           return (
@@ -328,6 +341,174 @@ export const WhatsappGatewayPanel: React.FC<WhatsappGatewayPanelProps> = ({
               />
             </div>
           </div>
+
+          {cfg.activeProvider === 'waba_official' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[var(--text-muted)] mb-1">Graph API Version</label>
+                  <input
+                    type="text"
+                    value={cfg.waba_official.graphApiVersion}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        waba_official: { ...cfg.waba_official, graphApiVersion: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[var(--text-muted)] mb-1">Phone Number ID</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. 104200918273645"
+                    value={cfg.waba_official.phoneNumberId}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        waba_official: { ...cfg.waba_official, phoneNumberId: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[var(--text-muted)] mb-1">WABA Business ID</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. 109823746510"
+                    value={cfg.waba_official.wabaId}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        waba_official: { ...cfg.waba_official, wabaId: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[var(--text-muted)] mb-1">
+                  Permanent Meta System User Access Token
+                </label>
+                <input
+                  type="password"
+                  placeholder="EAAG..."
+                  value={cfg.waba_official.accessToken}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      waba_official: { ...cfg.waba_official, accessToken: e.target.value },
+                    })
+                  }
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[var(--text-muted)] mb-1">
+                    Webhook Verify Token (hub.verify_token)
+                  </label>
+                  <input
+                    type="text"
+                    value={cfg.waba_official.verifyToken}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        waba_official: { ...cfg.waba_official, verifyToken: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[var(--text-muted)] mb-1">Meta App Secret</label>
+                  <input
+                    type="password"
+                    placeholder="For webhook HMAC verification"
+                    value={cfg.waba_official.appSecret}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        waba_official: { ...cfg.waba_official, appSecret: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 space-y-2.5">
+                <label className="flex items-center gap-2 cursor-pointer font-medium text-[var(--text-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={cfg.waba_official.useTemplate}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        waba_official: { ...cfg.waba_official, useTemplate: e.target.checked },
+                      })
+                    }
+                  />
+                  <span>Dispatch using Approved Meta HSM Template (vs. 24h Session Text)</span>
+                </label>
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="col-span-2">
+                    <label className="block text-[var(--text-muted)] mb-1">Template Name</label>
+                    <input
+                      type="text"
+                      value={cfg.waba_official.templateName}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          waba_official: { ...cfg.waba_official, templateName: e.target.value },
+                        })
+                      }
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono-tabular"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[var(--text-muted)] mb-1">Language Code</label>
+                    <input
+                      type="text"
+                      value={cfg.waba_official.templateLanguage}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          waba_official: {
+                            ...cfg.waba_official,
+                            templateLanguage: e.target.value,
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono-tabular"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-[var(--text-muted)] font-mono-tabular">
+                  <span className="truncate">
+                    Meta Callback (GET Verify + POST): {origin}/api/webhooks/whatsapp/waba_official
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(`${origin}/api/webhooks/whatsapp/waba_official`);
+                      onNotifyOk('Copied Meta WABA Webhook URL.');
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] shrink-0 cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>Copy URL</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {cfg.activeProvider === 'fonnte' && (
             <div className="space-y-3">

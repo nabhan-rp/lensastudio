@@ -7,6 +7,7 @@ import {
   Booking,
   DomainErrorLog,
   EnvironmentPolicy,
+  InvoiceTaxMode,
   KycSubmission,
   Merchant,
   NotificationLog,
@@ -37,9 +38,11 @@ import { QrisVerificationPanel } from './QrisVerificationPanel.tsx';
 import { WhatsappGatewayPanel } from './WhatsappGatewayPanel.tsx';
 import {
   AlertTriangle,
+  Archive,
   CheckSquare,
   Database,
   Download,
+  FileText,
   FolderPlus,
   HardDrive,
   Lock,
@@ -143,9 +146,15 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   const [newPkgUsd, setNewPkgUsd] = React.useState(285);
   const [newPkgDesc, setNewPkgDesc] = React.useState('');
 
-  // Admin monthly report state
+  // Admin monthly report & WHMCS batch accounting exporter state
   const [reportMonth, setReportMonth] = React.useState('2026-11');
   const [monthlyReport, setMonthlyReport] = React.useState<any>(null);
+  const [exportPeriodAll, setExportPeriodAll] = React.useState(false);
+  const [exportMerchantId, setExportMerchantId] = React.useState<'all' | number>('all');
+  const [exportStatus, setExportStatus] = React.useState<'all' | 'paid' | 'unpaid'>('all');
+  const [exportTaxMode, setExportTaxMode] = React.useState<InvoiceTaxMode>('inclusive');
+  const [batchExportLoading, setBatchExportLoading] = React.useState<'' | 'pdf' | 'zip' | 'csv'>('');
+  const [downloadingInvoiceId, setDownloadingInvoiceId] = React.useState<number | null>(null);
 
   // Admin RBAC users list
   const [usersList, setUsersList] = React.useState<UserProfile[]>([]);
@@ -416,6 +425,86 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const formatInvoiceNumber = (booking: Booking) => {
+    const year = (booking.sessionDate || '2026').slice(0, 4);
+    const sfx = String(booking.bookingCode || '').split('-').pop();
+    const seq =
+      sfx && /^\d+$/.test(sfx) ? sfx.padStart(4, '0') : String(booking.id).padStart(4, '0');
+    return `INV-${year}-${seq}`;
+  };
+
+  const handleDownloadInvoicePdf = async (booking: Booking) => {
+    setDownloadingInvoiceId(booking.id);
+    try {
+      const token = await getFirebaseIdToken();
+      const params = new URLSearchParams({
+        bookingCode: booking.bookingCode,
+        taxMode: exportTaxMode,
+      });
+      const res = await fetch(`/api/invoices/${booking.id}/pdf?${params.toString()}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || 'Failed to generate invoice PDF');
+      }
+      const invCode = formatInvoiceNumber(booking);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${invCode}.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notifyOk(`Downloaded WHMCS invoice ${invCode}.pdf`);
+    } catch (err: any) {
+      notifyErr(err.message || 'Invoice download failed');
+    } finally {
+      setDownloadingInvoiceId(null);
+    }
+  };
+
+  const handleBatchExportAccounting = async (format: 'pdf' | 'zip' | 'csv') => {
+    setBatchExportLoading(format);
+    try {
+      const token = await requireSignedInToken();
+      const params = new URLSearchParams({
+        format,
+        month: exportPeriodAll ? 'all' : reportMonth,
+        merchantId: String(exportMerchantId),
+        status: exportStatus,
+        taxMode: exportTaxMode,
+      });
+      const res = await fetch(`/api/invoices/export?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || `Batch ${format.toUpperCase()} export failed`);
+      }
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const filenameMatch = disposition.match(/filename="([^"]+)"/);
+      const defaultFilename =
+        format === 'zip'
+          ? `lensastudio-invoices-${exportPeriodAll ? 'all' : reportMonth}.zip`
+          : format === 'pdf'
+          ? `lensastudio-invoices-merged-${exportPeriodAll ? 'all' : reportMonth}.pdf`
+          : `lensastudio-accounting-${exportPeriodAll ? 'all' : reportMonth}.csv`;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filenameMatch?.[1] || defaultFilename;
+      a.click();
+      URL.revokeObjectURL(url);
+      notifyOk(`Batch accounting ${format.toUpperCase()} export ready (${a.download}).`);
+    } catch (err: any) {
+      notifyErr(err.message || 'Batch export failed');
+    } finally {
+      setBatchExportLoading('');
+    }
+  };
+
   const handleExportThemeXml = () => {
     const blob = new Blob([themeXml], { type: 'application/xml;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -601,6 +690,15 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                         </td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={downloadingInvoiceId === b.id}
+                              onClick={() => handleDownloadInvoicePdf(b)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <FileText className="w-3 h-3" />
+                              <span>{downloadingInvoiceId === b.id ? '...' : 'Invoice PDF'}</span>
+                            </button>
                             {b.deliveryDriveUrl && (
                               <a
                                 href={b.deliveryDriveUrl}
@@ -761,8 +859,17 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        disabled={downloadingInvoiceId === b.id}
+                        onClick={() => handleDownloadInvoicePdf(b)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>{downloadingInvoiceId === b.id ? '...' : 'Invoice PDF'}</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => handleBookingLifecycle(b, 'in_progress')}
-                        className="px-2.5 py-1.5 rounded-md border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                        className="px-2.5 py-1.5 rounded-md border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         In Progress
                       </button>
@@ -775,9 +882,9 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                             b.deliveryDriveUrl || `https://drive.google.com/drive/folders/${b.bookingCode.toLowerCase()}`
                           )
                         }
-                        className="px-2.5 py-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-medium cursor-pointer"
+                        className="px-2.5 py-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-medium whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        Complete & Deliver
+                        Complete &amp; Deliver
                       </button>
 
                       {getWorkspaceAccessToken() && (
@@ -992,11 +1099,13 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                         <th className="px-4 py-3">Gateway</th>
                         <th className="px-4 py-3">Status</th>
                         <th className="px-4 py-3 text-right">Amount</th>
+                        <th className="px-4 py-3 text-right">Invoice</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--border-hairline)]">
                       {payments.map((p) => {
                         const m = merchants.find((x) => x.id === p.merchantId);
+                        const linkedBooking = bookings.find((b) => b.id === p.bookingId);
                         return (
                           <tr key={p.id}>
                             <td className="px-4 py-3 font-mono-tabular">{p.externalRef}</td>
@@ -1007,6 +1116,25 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                               {p.currency === 'USD'
                                 ? `$${p.amount}`
                                 : formatCurrency(p.amount, undefined, 'IDR')}
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              {linkedBooking ? (
+                                <button
+                                  type="button"
+                                  disabled={downloadingInvoiceId === linkedBooking.id}
+                                  onClick={() => handleDownloadInvoicePdf(linkedBooking)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] font-mono-tabular whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  <FileText className="w-3 h-3" />
+                                  <span>
+                                    {downloadingInvoiceId === linkedBooking.id
+                                      ? '...'
+                                      : formatInvoiceNumber(linkedBooking)}
+                                  </span>
+                                </button>
+                              ) : (
+                                '-'
+                              )}
                             </td>
                           </tr>
                         );
@@ -1113,6 +1241,123 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                   </table>
                 </div>
               )}
+
+              {/* WHMCS Accounting Batch Invoice Exporter */}
+              <div className="border-t border-[var(--border-hairline)] pt-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h4 className="font-display text-sm font-semibold text-[var(--text-primary)]">
+                      WHMCS Accounting Invoice Batch Exporter
+                    </h4>
+                    <p className="text-xs text-[var(--text-muted)]">
+                      Generates sequential INV-YYYY-XXXX binary PDFs with PPN 11%, PAID/UNPAID stamps, and QRIS refs.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  <div>
+                    <label className="block text-[var(--text-muted)] mb-1">Period Scope</label>
+                    <select
+                      value={exportPeriodAll ? 'all' : 'month'}
+                      onChange={(e) => setExportPeriodAll(e.target.value === 'all')}
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
+                    >
+                      <option value="month">Selected Month ({reportMonth})</option>
+                      <option value="all">All Periods</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[var(--text-muted)] mb-1">Merchant Studio</label>
+                    <select
+                      value={exportMerchantId}
+                      onChange={(e) =>
+                        setExportMerchantId(
+                          e.target.value === 'all' ? 'all' : Number(e.target.value)
+                        )
+                      }
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
+                    >
+                      <option value="all">All Merchant Studios</option>
+                      {merchants.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.studioName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[var(--text-muted)] mb-1">Invoice Status</label>
+                    <select
+                      value={exportStatus}
+                      onChange={(e) =>
+                        setExportStatus(e.target.value as 'all' | 'paid' | 'unpaid')
+                      }
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
+                    >
+                      <option value="all">All (Paid &amp; Unpaid)</option>
+                      <option value="paid">Paid / Settled Only</option>
+                      <option value="unpaid">Unpaid / Pending Only</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[var(--text-muted)] mb-1">PPN 11% Tax Mode</label>
+                    <select
+                      value={exportTaxMode}
+                      onChange={(e) => setExportTaxMode(e.target.value as InvoiceTaxMode)}
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
+                    >
+                      <option value="inclusive">Tax Inclusive (Included in Total)</option>
+                      <option value="exclusive">Tax Exclusive (+11% Added)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 pt-1 text-xs">
+                  <button
+                    type="button"
+                    disabled={batchExportLoading !== ''}
+                    onClick={() => handleBatchExportAccounting('pdf')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>
+                      {batchExportLoading === 'pdf'
+                        ? 'Building Merged PDF...'
+                        : 'Export Merged PDF'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchExportLoading !== ''}
+                    onClick={() => handleBatchExportAccounting('zip')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                    <span>
+                      {batchExportLoading === 'zip'
+                        ? 'Packing Invoices ZIP...'
+                        : 'Export Invoices ZIP'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchExportLoading !== ''}
+                    onClick={() => handleBatchExportAccounting('csv')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {batchExportLoading === 'csv'
+                        ? 'Generating CSV...'
+                        : 'Export Accounting CSV'}
+                    </span>
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 

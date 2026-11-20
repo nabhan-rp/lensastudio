@@ -393,6 +393,17 @@ export const INITIAL_SEED = {
         'Halo {{customerName}}, pembayaran QRIS {{bookingCode}} sebesar {{amount}} telah diterima (PAID). Jadwal sesi: {{sessionDate}} di {{venueName}}.',
       messageTemplateReady:
         'Halo {{customerName}}, galeri foto {{bookingCode}} sudah siap di Google Drive & CDN: {{deliveryUrl}}',
+      waba_official: {
+        graphApiVersion: 'v21.0',
+        phoneNumberId: '',
+        wabaId: '',
+        accessToken: '',
+        verifyToken: 'lensa-waba-verify-token',
+        appSecret: '',
+        useTemplate: false,
+        templateName: 'booking_payment_confirmed',
+        templateLanguage: 'id',
+      },
       fonnte: {
         endpointUrl: 'https://api.fonnte.com/send',
         deviceToken: '',

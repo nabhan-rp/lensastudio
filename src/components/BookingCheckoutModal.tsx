@@ -14,7 +14,7 @@ import {
 import { formatCurrency, TRANSLATIONS } from '../i18n/translations.ts';
 import { checkCalendarFreeBusy, createShootCalendarEvent } from '../lib/workspace-client.ts';
 import { getWorkspaceAccessToken } from '../lib/firebase.ts';
-import { Calendar, CheckCircle2, ExternalLink, MapPin, QrCode, RefreshCw, Search, X } from 'lucide-react';
+import { Calendar, CheckCircle2, Download, ExternalLink, MapPin, QrCode, RefreshCw, Search, X } from 'lucide-react';
 
 interface BookingCheckoutModalProps {
   isOpen: boolean;
@@ -704,29 +704,73 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
               <div className="space-y-4">
                 <div className="flex items-start gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm text-emerald-700 dark:text-emerald-300">
                   <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
-                  <div>
+                  <div className="space-y-1">
                     <p className="font-medium">{t.paymentSuccess}</p>
-                    <p className="text-xs opacity-80 mt-1">
+                    <p className="font-mono-tabular text-xs opacity-90">
+                      Invoice INV-{(createdOrder.booking.sessionDate || '2026').slice(0, 4)}-
+                      {(() => {
+                        const sfx = String(createdOrder.booking.bookingCode || '').split('-').pop();
+                        return sfx && /^\d+$/.test(sfx)
+                          ? sfx.padStart(4, '0')
+                          : String(createdOrder.booking.id).padStart(4, '0');
+                      })()}{' '}
+                      · QRIS Ref {createdOrder.payment.externalRef}
+                    </p>
+                    <p className="text-xs opacity-80">
                       WhatsApp &rarr; {createdOrder.booking.customerWhatsapp} · Email &rarr;{' '}
                       {createdOrder.booking.customerEmail}
                     </p>
                   </div>
                 </div>
 
-                {getWorkspaceAccessToken() && !calendarSyncedLink && (
+                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => setCalendarConfirmOpen(true)}
-                    className="flex items-center gap-2 px-4 py-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    onClick={async () => {
+                      try {
+                        const pdfUrl = `/api/invoices/${createdOrder.booking.id}/pdf?bookingCode=${encodeURIComponent(
+                          createdOrder.booking.bookingCode
+                        )}`;
+                        const res = await fetch(pdfUrl);
+                        if (!res.ok) throw new Error('Unable to download invoice PDF');
+                        const blob = await res.blob();
+                        const objUrl = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        const year = (createdOrder.booking.sessionDate || '2026').slice(0, 4);
+                        const sfx = String(createdOrder.booking.bookingCode || '').split('-').pop();
+                        const seq =
+                          sfx && /^\d+$/.test(sfx)
+                            ? sfx.padStart(4, '0')
+                            : String(createdOrder.booking.id).padStart(4, '0');
+                        a.href = objUrl;
+                        a.download = `INV-${year}-${seq}.pdf`;
+                        a.click();
+                        URL.revokeObjectURL(objUrl);
+                      } catch (err) {
+                        console.error(err);
+                      }
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Calendar className="w-4 h-4" />
-                    <span>
-                      {language === 'id'
-                        ? 'Sinkronkan ke Google Calendar'
-                        : 'Sync Event to Google Calendar'}
-                    </span>
+                    <Download className="w-4 h-4" />
+                    <span>{language === 'id' ? 'Unduh Invoice PDF' : 'Download PDF Receipt'}</span>
                   </button>
-                )}
+
+                  {getWorkspaceAccessToken() && !calendarSyncedLink && (
+                    <button
+                      type="button"
+                      onClick={() => setCalendarConfirmOpen(true)}
+                      className="flex items-center gap-2 px-4 py-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Calendar className="w-4 h-4" />
+                      <span>
+                        {language === 'id'
+                          ? 'Sinkronkan ke Google Calendar'
+                          : 'Sync Event to Google Calendar'}
+                      </span>
+                    </button>
+                  )}
+                </div>
 
                 {calendarSyncedLink && (
                   <a

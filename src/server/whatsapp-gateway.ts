@@ -16,6 +16,17 @@ export function getDefaultWhatsappGatewayConfig(): WhatsappGatewayConfig {
       'Halo {{customerName}}, pembayaran QRIS {{bookingCode}} sebesar {{amount}} telah diterima (PAID). Jadwal sesi: {{sessionDate}} di {{venueName}}.',
     messageTemplateReady:
       'Halo {{customerName}}, galeri foto {{bookingCode}} sudah siap di Google Drive & CDN: {{deliveryUrl}}',
+    waba_official: {
+      graphApiVersion: process.env.WABA_GRAPH_VERSION || 'v21.0',
+      phoneNumberId: process.env.WABA_PHONE_NUMBER_ID || '',
+      wabaId: process.env.WABA_ACCOUNT_ID || '',
+      accessToken: process.env.WABA_ACCESS_TOKEN || '',
+      verifyToken: process.env.WABA_VERIFY_TOKEN || 'lensa-waba-verify-token',
+      appSecret: process.env.WABA_APP_SECRET || '',
+      useTemplate: false,
+      templateName: 'booking_payment_confirmed',
+      templateLanguage: 'id',
+    },
     fonnte: {
       endpointUrl: 'https://api.fonnte.com/send',
       deviceToken: process.env.FONNTE_TOKEN || '',
@@ -59,6 +70,7 @@ export function parseWhatsappGatewayConfig(rawJson?: string | null): WhatsappGat
     const parsed = JSON.parse(rawJson);
     const providerCandidate = String(parsed.activeProvider || defaults.activeProvider);
     const activeProvider: WhatsappProviderId = [
+      'waba_official',
       'fonnte',
       'wablas',
       'starsender',
@@ -72,6 +84,7 @@ export function parseWhatsappGatewayConfig(rawJson?: string | null): WhatsappGat
       ...defaults,
       ...parsed,
       activeProvider,
+      waba_official: { ...defaults.waba_official, ...(parsed.waba_official || {}) },
       fonnte: { ...defaults.fonnte, ...(parsed.fonnte || {}) },
       wablas: { ...defaults.wablas, ...(parsed.wablas || {}) },
       starsender: { ...defaults.starsender, ...(parsed.starsender || {}) },
@@ -153,7 +166,73 @@ export async function dispatchWhatsappMessage(input: {
   let dispatchResult: WhatsappDispatchResult;
 
   try {
-    if (provider === 'fonnte') {
+    if (provider === 'waba_official') {
+      const token = config.waba_official.accessToken.trim();
+      const phoneId = config.waba_official.phoneNumberId.trim();
+      const version = config.waba_official.graphApiVersion.trim() || 'v21.0';
+      if (!token || !phoneId) {
+        dispatchResult = {
+          ok: false,
+          provider,
+          recipient: target,
+          status: 'unconfigured',
+          detail: 'Meta WABA Phone Number ID or System User Access Token is not configured.',
+        };
+      } else {
+        const endpoint = `https://graph.facebook.com/${version}/${encodeURIComponent(phoneId)}/messages`;
+        const useTemplate =
+          Boolean(config.waba_official.useTemplate) &&
+          Boolean(config.waba_official.templateName.trim());
+        const bodyPayload = useTemplate
+          ? {
+              messaging_product: 'whatsapp',
+              recipient_type: 'individual',
+              to: target,
+              type: 'template',
+              template: {
+                name: config.waba_official.templateName.trim(),
+                language: { code: config.waba_official.templateLanguage || 'id' },
+                components: [
+                  {
+                    type: 'body',
+                    parameters: [{ type: 'text', text: input.message.slice(0, 1000) }],
+                  },
+                ],
+              },
+            }
+          : {
+              messaging_product: 'whatsapp',
+              recipient_type: 'individual',
+              to: target,
+              type: 'text',
+              text: { preview_url: false, body: input.message },
+            };
+
+        const res = await fetchWithTimeout(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = await res.json().catch(() => ({}));
+        const msgId = String(data?.messages?.[0]?.id || '');
+        const success = res.ok && Boolean(msgId);
+        dispatchResult = {
+          ok: success,
+          provider,
+          recipient: target,
+          status: success ? 'sent' : 'failed',
+          httpStatus: res.status,
+          externalMessageId: msgId,
+          detail: success
+            ? `Dispatched via Official Meta WABA Graph API (${version}).`
+            : String(data?.error?.message || `Meta Graph API returned HTTP ${res.status}`),
+          rawPreview: data,
+        };
+      }
+    } else if (provider === 'fonnte') {
       const token = config.fonnte.deviceToken.trim();
       const endpoint = config.fonnte.endpointUrl.trim() || 'https://api.fonnte.com/send';
       if (!token) {
@@ -356,7 +435,38 @@ export async function probeWhatsappGatewayNode(overrideProvider?: WhatsappProvid
   };
 
   try {
-    if (provider === 'fonnte') {
+    if (provider === 'waba_official') {
+      const token = config.waba_official.accessToken.trim();
+      const phoneId = config.waba_official.phoneNumberId.trim();
+      const version = config.waba_official.graphApiVersion.trim() || 'v21.0';
+      if (!token || !phoneId) {
+        statusResult = {
+          provider,
+          state: 'disconnected',
+          lastHeartbeatAt: now,
+          lastError: 'Meta WABA Phone Number ID or Access Token missing.',
+        };
+      } else {
+        const res = await fetchWithTimeout(
+          `https://graph.facebook.com/${version}/${encodeURIComponent(phoneId)}?fields=verified_name,display_phone_number,quality_rating`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        const connected = res.ok && Boolean(data?.display_phone_number || data?.id);
+        statusResult = {
+          provider,
+          state: connected ? 'connected' : 'disconnected',
+          phoneNumber: String(data?.display_phone_number || config.senderNumber),
+          lastHeartbeatAt: now,
+          lastError: connected
+            ? undefined
+            : String(data?.error?.message || `Graph API HTTP ${res.status}`),
+        };
+      }
+    } else if (provider === 'fonnte') {
       if (!config.fonnte.deviceToken) {
         statusResult = {
           provider,

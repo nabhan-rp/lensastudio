@@ -176,11 +176,14 @@ export interface PaymentVerificationLog {
 }
 
 export type WhatsappProviderId =
+  | 'waba_official'
   | 'fonnte'
   | 'wablas'
   | 'starsender'
   | 'baileys_selfhost'
   | 'zapo_selfhost';
+
+export type InvoiceTaxMode = 'inclusive' | 'exclusive';
 
 export interface WhatsappGatewayConfig {
   activeProvider: WhatsappProviderId;
@@ -190,6 +193,17 @@ export interface WhatsappGatewayConfig {
   webhookSharedSecret: string;
   messageTemplatePaid: string;
   messageTemplateReady: string;
+  waba_official: {
+    graphApiVersion: string;
+    phoneNumberId: string;
+    wabaId: string;
+    accessToken: string;
+    verifyToken: string;
+    appSecret: string;
+    useTemplate: boolean;
+    templateName: string;
+    templateLanguage: string;
+  };
   fonnte: {
     endpointUrl: string;
     deviceToken: string;

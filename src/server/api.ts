@@ -58,6 +58,13 @@ import {
   renderWhatsappTemplate,
 } from './whatsapp-gateway.ts';
 import {
+  buildWhmcsInvoiceRecord,
+  generateAccountingCsv,
+  generateBatchInvoicesZipBuffer,
+  generateBatchMergedPdfBuffer,
+  generateSingleInvoicePdfBuffer,
+} from './invoice-pdf.ts';
+import {
   VALID_ENV_MODES,
   getBootAppEnv,
   isAppEnvLocked,
@@ -66,6 +73,7 @@ import {
 import type {
   AppEnvironmentMode,
   BlogCommentPolicy,
+  InvoiceTaxMode,
   KycProviderId,
   StaffDepartment,
   UserRole,
@@ -2133,6 +2141,23 @@ apiRouter.get('/whatsapp/deployment-artifacts', requireAuth, async (req: AuthReq
   }
 });
 
+apiRouter.get('/webhooks/whatsapp/waba_official', async (req, res) => {
+  try {
+    const mode = String(req.query['hub.mode'] || '');
+    const token = String(req.query['hub.verify_token'] || '');
+    const challenge = String(req.query['hub.challenge'] || '');
+    const settings = await getPlatformSettingsRecord();
+    const waCfg = parseWhatsappGatewayConfig(settings.whatsappConfigJson);
+
+    if (mode === 'subscribe' && token && token === waCfg.waba_official.verifyToken) {
+      return res.status(200).type('text/plain').send(challenge);
+    }
+    return res.status(403).json({ error: 'Meta WABA webhook verify_token mismatch' });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'WABA verification failed' });
+  }
+});
+
 apiRouter.post('/webhooks/whatsapp/:provider', async (req, res) => {
   try {
     const provider = String(req.params.provider || 'baileys_selfhost');
@@ -2151,12 +2176,13 @@ apiRouter.post('/webhooks/whatsapp/:provider', async (req, res) => {
           ? waCfg.baileys_selfhost.bridgeSecret || waCfg.webhookSharedSecret
           : waCfg.webhookSharedSecret;
 
-    if (expectedSecret && incomingSecret && incomingSecret !== expectedSecret) {
+    if (provider !== 'waba_official' && expectedSecret && incomingSecret && incomingSecret !== expectedSecret) {
       return res.status(401).json({ error: 'Invalid WhatsApp bridge webhook secret' });
     }
 
     const body = req.body || {};
     const validProvider = [
+      'waba_official',
       'fonnte',
       'wablas',
       'starsender',
@@ -2166,8 +2192,9 @@ apiRouter.post('/webhooks/whatsapp/:provider', async (req, res) => {
       ? (provider as any)
       : waCfg.activeProvider;
 
+    const wabaEntryStatus = body?.entry?.[0]?.changes?.[0]?.value?.statuses?.[0]?.status;
     const nextState =
-      body.state === 'connected' || body.event === 'session_connected'
+      body.state === 'connected' || body.event === 'session_connected' || Boolean(wabaEntryStatus)
         ? 'connected'
         : body.state === 'qr_ready' || body.event === 'qr_updated' || body.qr
           ? 'qr_ready'
@@ -2197,7 +2224,7 @@ apiRouter.post('/webhooks/whatsapp/:provider', async (req, res) => {
       resourceType: 'whatsapp_gateway',
       resourceId: provider,
       metadata: {
-        event: body.event || 'status_sync',
+        event: body.event || (wabaEntryStatus ? `waba_status_${wabaEntryStatus}` : 'status_sync'),
         state: nextState,
         phoneNumber: waCfg.nodeStatus.phoneNumber,
       },
@@ -2208,6 +2235,125 @@ apiRouter.post('/webhooks/whatsapp/:provider', async (req, res) => {
   } catch (error: any) {
     res.status(resolveHttpErrorStatus(error)).json({
       error: error?.message || 'WhatsApp webhook error',
+    });
+  }
+});
+
+// ==================== WHMCS INVOICE PDF & ACCOUNTING BATCH EXPORTS ====================
+
+apiRouter.get('/invoices/export', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const format = String(req.query.format || 'pdf').toLowerCase();
+    const month = String(req.query.month || 'all');
+    const merchantFilter = String(req.query.merchantId || 'all');
+    const statusFilter = String(req.query.status || 'all').toLowerCase();
+    const taxMode: InvoiceTaxMode =
+      String(req.query.taxMode || 'inclusive') === 'exclusive' ? 'exclusive' : 'inclusive';
+
+    const data = await getBootstrapData();
+    const filteredBookings = data.bookings.filter((b) => {
+      if (month !== 'all' && month && !b.sessionDate.startsWith(month)) return false;
+      if (merchantFilter !== 'all' && String(b.merchantId) !== merchantFilter) return false;
+      if (statusFilter === 'paid') {
+        return ['paid', 'confirmed', 'in_progress', 'completed'].includes(b.status);
+      }
+      if (statusFilter === 'unpaid') {
+        return b.status === 'pending_payment';
+      }
+      return true;
+    });
+
+    const invoices = filteredBookings.map((booking) =>
+      buildWhmcsInvoiceRecord({
+        booking,
+        payment: data.payments.find((p) => p.bookingId === booking.id),
+        merchant: data.merchants.find((m) => m.id === booking.merchantId),
+        pkg: data.packages.find((p) => p.id === booking.packageId),
+        taxMode,
+      })
+    );
+
+    const periodTag = month === 'all' ? 'all-periods' : month;
+    const studioObj =
+      merchantFilter !== 'all'
+        ? data.merchants.find((m) => String(m.id) === merchantFilter)
+        : undefined;
+    const studioLabel = studioObj ? studioObj.studioName : 'All Merchants';
+
+    if (format === 'csv') {
+      const csv = generateAccountingCsv(invoices);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="lensastudio-accounting-${periodTag}.csv"`
+      );
+      return res.status(200).send(csv);
+    }
+
+    if (format === 'zip') {
+      const zipBuf = await generateBatchInvoicesZipBuffer(invoices);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="lensastudio-invoices-${periodTag}.zip"`
+      );
+      return res.status(200).send(zipBuf);
+    }
+
+    const pdfBuf = await generateBatchMergedPdfBuffer(invoices, {
+      periodLabel: month === 'all' ? 'All Dates' : month,
+      studioLabel,
+      statusFilter,
+    });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="lensastudio-batch-invoices-${periodTag}.pdf"`
+    );
+    return res.status(200).send(pdfBuf);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Batch invoice export failed',
+    });
+  }
+});
+
+apiRouter.get('/invoices/:bookingId/pdf', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    const bookingId = Number(req.params.bookingId);
+    const bookingCodeQuery = String(req.query.bookingCode || '').trim();
+    const taxMode: InvoiceTaxMode =
+      String(req.query.taxMode || 'inclusive') === 'exclusive' ? 'exclusive' : 'inclusive';
+
+    const data = await getBootstrapData();
+    const booking = data.bookings.find((b) => b.id === bookingId);
+    if (!booking) {
+      return res.status(404).json({ error: 'Booking not found for invoice PDF.' });
+    }
+
+    // Require signed-in user or exact bookingCode possession (prevents sequential ID scraping)
+    if (!req.user && bookingCodeQuery !== booking.bookingCode) {
+      return res.status(401).json({
+        error: 'Provide matching bookingCode or sign in to download this PDF invoice.',
+      });
+    }
+
+    const inv = buildWhmcsInvoiceRecord({
+      booking,
+      payment: data.payments.find((p) => p.bookingId === booking.id),
+      merchant: data.merchants.find((m) => m.id === booking.merchantId),
+      pkg: data.packages.find((p) => p.id === booking.packageId),
+      taxMode,
+    });
+
+    const pdfBuf = await generateSingleInvoicePdfBuffer(inv);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${inv.invoiceNumber}.pdf"`);
+    return res.status(200).send(pdfBuf);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to generate WHMCS invoice PDF',
     });
   }
 });
