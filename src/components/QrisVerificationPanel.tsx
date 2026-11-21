@@ -27,6 +27,7 @@ const DEFAULT_QRIS_CONFIG: QrisPaymentVerificationConfig = {
   autoPollEnabled: true,
   pollIntervalSeconds: 5,
   pollWindowMinutes: 30,
+  qrisExpiryMinutes: 15,
   midtrans: { isSandbox: true, merchantId: 'G812345678', clientKey: '', serverKey: '' },
   xendit: { isSandbox: true, secretKey: '', webhookCallbackToken: '' },
   gobiz: {
@@ -305,7 +306,7 @@ export const QrisVerificationPanel: React.FC<QrisVerificationPanelProps> = ({
               className="h-4 w-4 accent-[var(--accent-primary)]"
             />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-[var(--text-muted)] mb-1">Poll Interval (sec)</label>
               <input
@@ -328,6 +329,24 @@ export const QrisVerificationPanel: React.FC<QrisVerificationPanelProps> = ({
                 value={cfg.pollWindowMinutes}
                 onChange={(e) =>
                   setCfg({ ...cfg, pollWindowMinutes: Math.max(5, Number(e.target.value)) })
+                }
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+              />
+            </div>
+            <div>
+              <label className="block text-[var(--text-muted)] mb-1">
+                {language === 'id' ? 'Batas Waktu QRIS (mnt)' : 'QRIS Countdown (min)'}
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={1440}
+                value={cfg.qrisExpiryMinutes ?? 15}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    qrisExpiryMinutes: Math.min(1440, Math.max(1, Number(e.target.value) || 15)),
+                  })
                 }
                 className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
               />

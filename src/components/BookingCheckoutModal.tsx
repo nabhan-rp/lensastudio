@@ -15,7 +15,7 @@ import {
 import { formatCurrency, TRANSLATIONS } from '../i18n/translations.ts';
 import { checkCalendarFreeBusy, createShootCalendarEvent } from '../lib/workspace-client.ts';
 import { getWorkspaceAccessToken } from '../lib/firebase.ts';
-import { Calendar, CheckCircle2, Download, ExternalLink, MapPin, QrCode, RefreshCw, Search, X } from 'lucide-react';
+import { Calendar, CheckCircle2, Clock, Download, ExternalLink, MapPin, QrCode, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
 
 interface BookingCheckoutModalProps {
   isOpen: boolean;
@@ -32,7 +32,33 @@ interface BookingCheckoutModalProps {
   user: UserProfile | null;
   environmentPolicy?: EnvironmentPolicy;
   aiConfig?: AiFeatureConfig;
+  paymentConfigJson?: string;
   onRefreshData: () => Promise<void>;
+}
+
+function parseQrisExpiryMinutes(raw?: string): number {
+  if (!raw) return 15;
+  try {
+    const parsed = JSON.parse(raw);
+    const val = Number(parsed?.qrisExpiryMinutes);
+    if (Number.isFinite(val) && val >= 1) {
+      return Math.min(1440, Math.round(val));
+    }
+  } catch {
+    // ignore invalid json
+  }
+  return 15;
+}
+
+function formatCountdownClock(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 interface GroundedVenue {
@@ -56,6 +82,7 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
   user,
   environmentPolicy,
   aiConfig,
+  paymentConfigJson,
   onRefreshData,
 }) => {
   const t = TRANSLATIONS[language].booking;
@@ -103,11 +130,26 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
   const [confirmingPay, setConfirmingPay] = React.useState(false);
   const [pollingStatusMsg, setPollingStatusMsg] = React.useState('');
   const [sseConnected, setSseConnected] = React.useState(false);
+  const [syncToGoogleCalendar, setSyncToGoogleCalendar] = React.useState<boolean>(() =>
+    Boolean(getWorkspaceAccessToken())
+  );
+  const [calendarSyncStatus, setCalendarSyncStatus] = React.useState<
+    'idle' | 'syncing' | 'synced' | 'needs_auth' | 'error'
+  >('idle');
+  const [calendarSyncError, setCalendarSyncError] = React.useState('');
   const [calendarConfirmOpen, setCalendarConfirmOpen] = React.useState(false);
   const [calendarSyncedLink, setCalendarSyncedLink] = React.useState('');
+  const calendarAutoSyncedRef = React.useRef<number | null>(null);
   const [amountMode, setAmountMode] = React.useState<'auto' | 'custom'>('auto');
   const [customAmountIdr, setCustomAmountIdr] = React.useState<number>(500000);
   const [regeneratingQris, setRegeneratingQris] = React.useState(false);
+  const qrisExpiryMinutes = React.useMemo(
+    () => parseQrisExpiryMinutes(paymentConfigJson),
+    [paymentConfigJson]
+  );
+  const totalQrisSeconds = qrisExpiryMinutes * 60;
+  const [qrisIssuedAt, setQrisIssuedAt] = React.useState<number>(() => Date.now());
+  const [qrisNowMs, setQrisNowMs] = React.useState<number>(() => Date.now());
 
   React.useEffect(() => {
     if (initialMerchantId) setMerchantId(initialMerchantId);
@@ -147,6 +189,25 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
     }
   }, [bookings, createdOrder]);
 
+  React.useEffect(() => {
+    if (!isOpen) return;
+    if (!createdOrder) {
+      setSyncToGoogleCalendar(Boolean(getWorkspaceAccessToken()));
+      setCalendarSyncStatus('idle');
+      setCalendarSyncError('');
+      calendarAutoSyncedRef.current = null;
+    }
+  }, [isOpen, user?.uid]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  React.useEffect(() => {
+    if (!isOpen || !createdOrder || settled || createdOrder.payment.gateway === 'stripe') return;
+    setQrisNowMs(Date.now());
+    const interval = window.setInterval(() => {
+      setQrisNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [isOpen, createdOrder?.payment.id, settled, createdOrder?.payment.gateway]);
+
   // Real-time SSE listener for automatic QRIS settlement
   React.useEffect(() => {
     if (!isOpen || !createdOrder || settled) return;
@@ -180,6 +241,63 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
       setSseConnected(false);
     };
   }, [isOpen, createdOrder, settled, onRefreshData]);
+
+  // Auto-sync to Google Calendar upon payment settlement when toggle is enabled
+  React.useEffect(() => {
+    if (!isOpen || !settled || !createdOrder || !syncToGoogleCalendar || calendarSyncedLink) {
+      return;
+    }
+    if (calendarAutoSyncedRef.current === createdOrder.booking.id) {
+      return;
+    }
+    calendarAutoSyncedRef.current = createdOrder.booking.id;
+
+    if (!getWorkspaceAccessToken()) {
+      setCalendarSyncStatus('needs_auth');
+      return;
+    }
+
+    const pkg = packages.find((p) => p.id === packageId) || packages.find((p) => p.merchantId === merchantId);
+    const studio = merchants.find((m) => m.id === merchantId);
+
+    let cancelled = false;
+    setCalendarSyncStatus('syncing');
+    setCalendarSyncError('');
+
+    createShootCalendarEvent({
+      summary: `${studio?.studioName || 'LensaStudio'} — ${pkg?.title || 'Photo Session'} (${createdOrder.booking.bookingCode})`,
+      location: createdOrder.booking.venueName,
+      description: `Booking ${createdOrder.booking.bookingCode} · Client: ${createdOrder.booking.customerName} (${createdOrder.booking.customerWhatsapp})`,
+      sessionDate: createdOrder.booking.sessionDate,
+      startTime: createdOrder.booking.startTime,
+      endTime: createdOrder.booking.endTime,
+      attendeeEmail: createdOrder.booking.customerEmail,
+    })
+      .then((evt) => {
+        if (cancelled) return;
+        setCalendarSyncedLink(evt.htmlLink);
+        setCalendarSyncStatus('synced');
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setCalendarSyncStatus('error');
+        setCalendarSyncError(err?.message || 'Google Calendar auto-sync failed');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isOpen,
+    settled,
+    createdOrder,
+    syncToGoogleCalendar,
+    calendarSyncedLink,
+    packages,
+    packageId,
+    merchants,
+    merchantId,
+  ]);
 
   if (!isOpen) return null;
 
@@ -278,6 +396,9 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
         payment: data.payment,
         qrDataUrl: data.qrDataUrl || '',
       });
+      const now = Date.now();
+      setQrisIssuedAt(now);
+      setQrisNowMs(now);
       await onRefreshData();
     } catch (err: any) {
       setErrorMsg(err.message || 'Booking submission error');
@@ -383,6 +504,9 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
             }
           : prev
       );
+      const now = Date.now();
+      setQrisIssuedAt(now);
+      setQrisNowMs(now);
       setPollingStatusMsg(
         `QRIS Tag 54 regenerated (${formatCurrency(data.amountIdr, undefined, 'IDR')})`
       );
@@ -394,11 +518,24 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
     }
   };
 
+  const qrisElapsedSec = Math.max(0, Math.floor((qrisNowMs - qrisIssuedAt) / 1000));
+  const qrisRemainingSec = Math.max(0, totalQrisSeconds - qrisElapsedSec);
+  const qrisExpired =
+    Boolean(createdOrder) &&
+    !settled &&
+    createdOrder?.payment.gateway !== 'stripe' &&
+    qrisRemainingSec === 0;
+  const qrisProgressPct =
+    totalQrisSeconds > 0 ? Math.min(100, Math.max(0, (qrisRemainingSec / totalQrisSeconds) * 100)) : 0;
+
   const resetAndClose = () => {
     setCreatedOrder(null);
     setSettled(false);
     setPollingStatusMsg('');
     setCalendarSyncedLink('');
+    setCalendarSyncStatus('idle');
+    setCalendarSyncError('');
+    calendarAutoSyncedRef.current = null;
     setErrorMsg('');
     setAmountMode('auto');
     onClose();
@@ -778,6 +915,45 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
               />
             </div>
 
+            {/* Sync to Google Calendar Opt-In Toggle */}
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 flex items-center justify-between gap-4">
+              <div className="flex items-start gap-2.5">
+                <Calendar className="w-4 h-4 text-[var(--accent-primary)] shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    {language === 'id' ? 'Sinkronkan ke Google Calendar' : 'Sync to Google Calendar'}
+                  </div>
+                  <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+                    {getWorkspaceAccessToken()
+                      ? language === 'id'
+                        ? 'Otomatis membuat undangan kalender saat pembayaran berhasil.'
+                        : 'Automatically add session invite to your Google Calendar upon settlement.'
+                      : language === 'id'
+                        ? 'Login Google SSO untuk aktifkan sinkronisasi kalender otomatis saat lunas.'
+                        : 'Sign in with Google SSO to enable automatic calendar invites once paid.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={syncToGoogleCalendar}
+                aria-label="Sync to Google Calendar"
+                onClick={() => setSyncToGoogleCalendar((v) => !v)}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                  syncToGoogleCalendar
+                    ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                    syncToGoogleCalendar ? 'translate-x-5.5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
             <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-4">
               <div>
                 <span className="text-xs text-[var(--text-muted)]">
@@ -812,12 +988,89 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
           <div className="space-y-6">
             <div className="flex flex-col md:flex-row items-center gap-6 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-6">
               {createdOrder.qrDataUrl ? (
-                <div className="shrink-0 rounded-lg bg-white p-3 border border-neutral-200">
-                  <img
-                    src={createdOrder.qrDataUrl}
-                    alt="QRIS GoPay Dynamic QR"
-                    className="h-44 w-44 object-contain"
-                  />
+                <div className="shrink-0 space-y-2.5">
+                  <div className="relative rounded-xl bg-white p-3.5 border-2 border-[var(--accent-primary)]/40 shadow-sm overflow-hidden">
+                    {/* Corner Viewfinder Brackets */}
+                    <span className="pointer-events-none absolute top-1.5 left-1.5 h-3.5 w-3.5 border-t-2 border-l-2 border-[var(--accent-primary)] rounded-tl-xs" />
+                    <span className="pointer-events-none absolute top-1.5 right-1.5 h-3.5 w-3.5 border-t-2 border-r-2 border-[var(--accent-primary)] rounded-tr-xs" />
+                    <span className="pointer-events-none absolute bottom-1.5 left-1.5 h-3.5 w-3.5 border-b-2 border-l-2 border-[var(--accent-primary)] rounded-bl-xs" />
+                    <span className="pointer-events-none absolute bottom-1.5 right-1.5 h-3.5 w-3.5 border-b-2 border-r-2 border-[var(--accent-primary)] rounded-br-xs" />
+
+                    {/* Active Animated QRIS Scan Line */}
+                    {!settled && !qrisExpired && createdOrder.payment.gateway !== 'stripe' && (
+                      <div
+                        aria-hidden="true"
+                        className="animate-qris-scan pointer-events-none absolute inset-x-2 top-3 z-10 h-1 rounded-full bg-gradient-to-r from-transparent via-[var(--accent-primary)] to-transparent shadow-[0_0_10px_var(--accent-primary)]"
+                      />
+                    )}
+
+                    <img
+                      src={createdOrder.qrDataUrl}
+                      alt="QRIS GoPay Dynamic QR"
+                      className={`h-44 w-44 object-contain transition-opacity ${
+                        qrisExpired ? 'opacity-20 blur-[1px]' : 'opacity-100'
+                      }`}
+                    />
+
+                    {/* Settled Badge */}
+                    {settled && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-emerald-950/75 text-white p-3 text-center">
+                        <CheckCircle2 className="w-8 h-8 text-emerald-400 mb-1" />
+                        <span className="text-xs font-semibold">QRIS Settled</span>
+                      </div>
+                    )}
+
+                    {/* Expired Lockout Overlay */}
+                    {qrisExpired && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/75 text-white p-3 text-center gap-2">
+                        <span className="text-xs font-semibold uppercase tracking-wide text-amber-300">
+                          {language === 'id' ? 'QRIS Kedaluwarsa' : 'QRIS Expired'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={regeneratingQris}
+                          onClick={() => handleRegenerateQris(amountMode, customAmountIdr)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-[11px] font-semibold cursor-pointer"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${regeneratingQris ? 'animate-spin' : ''}`} />
+                          <span>{language === 'id' ? 'Buat Ulang QRIS' : 'Regenerate QRIS'}</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Live Countdown Timer Bar */}
+                  {!settled && createdOrder.payment.gateway !== 'stripe' && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] font-mono-tabular">
+                        <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
+                          <Clock className="w-3 h-3" />
+                          <span>{language === 'id' ? 'Berlaku' : 'Expires'}</span>
+                        </span>
+                        <span
+                          className={`font-semibold ${
+                            qrisExpired
+                              ? 'text-red-600 dark:text-red-400'
+                              : qrisRemainingSec <= 120
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {formatCountdownClock(qrisRemainingSec)}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[var(--border-hairline)] overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-500 ${
+                            qrisRemainingSec <= 120
+                              ? 'bg-amber-500'
+                              : 'bg-[var(--accent-primary)]'
+                          }`}
+                          style={{ width: `${qrisProgressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="flex h-44 w-44 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
@@ -826,8 +1079,32 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
               )}
 
               <div className="space-y-2.5 text-sm flex-1 w-full">
-                <div className="font-mono-tabular text-xs text-[var(--text-muted)]">
-                  {createdOrder.booking.bookingCode} · {createdOrder.payment.gateway.toUpperCase()}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-mono-tabular text-xs text-[var(--text-muted)]">
+                    {createdOrder.booking.bookingCode} · {createdOrder.payment.gateway.toUpperCase()}
+                  </div>
+                  {!settled && (
+                    <button
+                      type="button"
+                      onClick={() => setSyncToGoogleCalendar((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
+                        syncToGoogleCalendar
+                          ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/10 text-[var(--text-primary)]'
+                          : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                      }`}
+                    >
+                      <Calendar className="w-3 h-3 text-[var(--accent-primary)]" />
+                      <span>
+                        {syncToGoogleCalendar
+                          ? language === 'id'
+                            ? 'Auto Calendar: ON'
+                            : 'Auto Calendar: ON'
+                          : language === 'id'
+                            ? 'Auto Calendar: OFF'
+                            : 'Auto Calendar: OFF'}
+                      </span>
+                    </button>
+                  )}
                 </div>
                 <div className="font-mono-tabular text-2xl font-bold">
                   {createdOrder.payment.currency === 'USD'
@@ -1020,14 +1297,46 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
                   )}
                 </div>
 
+                {calendarSyncStatus === 'syncing' && (
+                  <div className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-xs text-[var(--text-muted)]">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-[var(--accent-primary)]" />
+                    <span>
+                      {language === 'id'
+                        ? 'Menyinkronkan jadwal sesi ke Google Calendar Anda...'
+                        : 'Auto-syncing session invite to your Google Calendar...'}
+                    </span>
+                  </div>
+                )}
+
+                {calendarSyncStatus === 'needs_auth' && !calendarSyncedLink && (
+                  <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+                    {language === 'id'
+                      ? 'Auto-sync Google Calendar aktif, namun sesi Google Calendar Anda belum terotorisasi. Masuk dengan Google SSO di header untuk sinkronisasi otomatis.'
+                      : 'Google Calendar auto-sync was enabled, but Calendar permissions are not authorized yet. Sign in with Google SSO in the header to add this invite.'}
+                  </div>
+                )}
+
+                {calendarSyncStatus === 'error' && calendarSyncError && !calendarSyncedLink && (
+                  <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
+                    {calendarSyncError}
+                  </div>
+                )}
+
                 {calendarSyncedLink && (
                   <a
                     href={calendarSyncedLink}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent-primary)] hover:underline"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:underline"
                   >
-                    <span>Google Calendar Event Created</span>
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>
+                      {calendarSyncStatus === 'synced'
+                        ? language === 'id'
+                          ? 'Otomatis Tersinkron ke Google Calendar'
+                          : 'Auto-Synced to Google Calendar'
+                        : 'Google Calendar Event Created'}
+                    </span>
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 )}
@@ -1103,8 +1412,8 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
                   <button
                     type="button"
                     onClick={handlePollProviderStatus}
-                    disabled={confirmingPay}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    disabled={confirmingPay || qrisExpired}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-45 cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${confirmingPay ? 'animate-spin' : ''}`} />
                     <span>
@@ -1115,8 +1424,8 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
                     <button
                       type="button"
                       onClick={handleConfirmPayment}
-                      disabled={confirmingPay}
-                      className="px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer"
+                      disabled={confirmingPay || qrisExpired}
+                      className="px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 disabled:opacity-45 cursor-pointer"
                     >
                       {confirmingPay ? 'Verifying...' : t.confirmPayment}
                     </button>

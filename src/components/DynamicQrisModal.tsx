@@ -8,7 +8,7 @@ import {
   Payment,
 } from '../types/platform.ts';
 import { getFirebaseIdToken } from '../lib/firebase.ts';
-import { Copy, Download, MessageCircle, QrCode, RefreshCw, X } from 'lucide-react';
+import { Clock, Copy, Download, MessageCircle, QrCode, RefreshCw, X } from 'lucide-react';
 
 interface DynamicQrisModalProps {
   isOpen: boolean;
@@ -17,11 +17,35 @@ interface DynamicQrisModalProps {
   bookings: Booking[];
   packages: PackageItem[];
   payments: Payment[];
+  paymentConfigJson?: string;
   language: AppLanguage;
   onClose: () => void;
   onRefreshData: () => Promise<void>;
   onNotifyOk: (msg: string) => void;
   onNotifyErr: (msg: string) => void;
+}
+
+function parseQrisExpiryMinutesModal(raw?: string): number {
+  if (!raw) return 15;
+  try {
+    const parsed = JSON.parse(raw);
+    const val = Number(parsed?.qrisExpiryMinutes);
+    if (Number.isFinite(val) && val >= 1) return Math.min(1440, Math.round(val));
+  } catch {
+    // ignore
+  }
+  return 15;
+}
+
+function formatClock(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export const DynamicQrisModal: React.FC<DynamicQrisModalProps> = ({
@@ -31,6 +55,7 @@ export const DynamicQrisModal: React.FC<DynamicQrisModalProps> = ({
   bookings,
   packages,
   payments,
+  paymentConfigJson,
   language,
   onClose,
   onRefreshData,
@@ -55,6 +80,13 @@ export const DynamicQrisModal: React.FC<DynamicQrisModalProps> = ({
     qrDataUrl: string;
     merchantName: string;
   } | null>(null);
+  const expiryMinutes = React.useMemo(
+    () => parseQrisExpiryMinutesModal(paymentConfigJson),
+    [paymentConfigJson]
+  );
+  const totalSeconds = expiryMinutes * 60;
+  const [generatedAtMs, setGeneratedAtMs] = React.useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = React.useState<number>(() => Date.now());
 
   React.useEffect(() => {
     if (!isOpen) return;
@@ -65,6 +97,13 @@ export const DynamicQrisModal: React.FC<DynamicQrisModalProps> = ({
     }
     setResult(null);
   }, [isOpen, initialBookingId, bookings]);
+
+  React.useEffect(() => {
+    if (!isOpen || !result) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isOpen, result]);
 
   const activeBooking =
     selectedBookingId !== 'custom'
@@ -127,6 +166,9 @@ export const DynamicQrisModal: React.FC<DynamicQrisModalProps> = ({
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Dynamic QRIS generation failed');
       setResult(data);
+      const issued = Date.now();
+      setGeneratedAtMs(issued);
+      setNowMs(issued);
       await onRefreshData();
       if (sendWhatsapp) {
         onNotifyOk(
@@ -331,14 +373,81 @@ export const DynamicQrisModal: React.FC<DynamicQrisModalProps> = ({
         </div>
 
         {/* Rendered Output QR Card */}
-        {result && (
+        {result && (() => {
+          const elapsed = Math.max(0, Math.floor((nowMs - generatedAtMs) / 1000));
+          const remaining = Math.max(0, totalSeconds - elapsed);
+          const expired = remaining === 0;
+          const progressPct = totalSeconds > 0 ? Math.min(100, Math.max(0, (remaining / totalSeconds) * 100)) : 0;
+
+          return (
           <div className="flex flex-col sm:flex-row items-center gap-6 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-5">
-            <div className="shrink-0 rounded-lg bg-white p-3 border border-neutral-200">
-              <img
-                src={result.qrDataUrl}
-                alt={`Dynamic QRIS ${result.invoiceNumber}`}
-                className="h-44 w-44 object-contain"
-              />
+            <div className="shrink-0 space-y-2">
+              <div className="relative rounded-xl bg-white p-3.5 border-2 border-[var(--accent-primary)]/40 shadow-sm overflow-hidden">
+                <span className="pointer-events-none absolute top-1.5 left-1.5 h-3.5 w-3.5 border-t-2 border-l-2 border-[var(--accent-primary)] rounded-tl-xs" />
+                <span className="pointer-events-none absolute top-1.5 right-1.5 h-3.5 w-3.5 border-t-2 border-r-2 border-[var(--accent-primary)] rounded-tr-xs" />
+                <span className="pointer-events-none absolute bottom-1.5 left-1.5 h-3.5 w-3.5 border-b-2 border-l-2 border-[var(--accent-primary)] rounded-bl-xs" />
+                <span className="pointer-events-none absolute bottom-1.5 right-1.5 h-3.5 w-3.5 border-b-2 border-r-2 border-[var(--accent-primary)] rounded-br-xs" />
+
+                {!expired && (
+                  <div
+                    aria-hidden="true"
+                    className="animate-qris-scan pointer-events-none absolute inset-x-2 top-3 z-10 h-1 rounded-full bg-gradient-to-r from-transparent via-[var(--accent-primary)] to-transparent shadow-[0_0_10px_var(--accent-primary)]"
+                  />
+                )}
+
+                <img
+                  src={result.qrDataUrl}
+                  alt={`Dynamic QRIS ${result.invoiceNumber}`}
+                  className={`h-44 w-44 object-contain transition-opacity ${
+                    expired ? 'opacity-20 blur-[1px]' : 'opacity-100'
+                  }`}
+                />
+
+                {expired && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/75 text-white p-3 text-center gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-amber-300">
+                      {language === 'id' ? 'QRIS Kedaluwarsa' : 'QRIS Expired'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={generating}
+                      onClick={() => handleGenerate(false)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-[11px] font-semibold cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${generating ? 'animate-spin' : ''}`} />
+                      <span>{language === 'id' ? 'Buat Ulang QRIS' : 'Regenerate QRIS'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-mono-tabular">
+                  <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
+                    <Clock className="w-3 h-3" />
+                    <span>{language === 'id' ? 'Batas Waktu' : 'Expires'}</span>
+                  </span>
+                  <span
+                    className={`font-semibold ${
+                      expired
+                        ? 'text-red-600 dark:text-red-400'
+                        : remaining <= 120
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {formatClock(remaining)}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[var(--border-hairline)] overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-500 ${
+                      remaining <= 120 ? 'bg-amber-500' : 'bg-[var(--accent-primary)]'
+                    }`}
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="flex-1 space-y-2.5 min-w-0">
@@ -386,7 +495,8 @@ export const DynamicQrisModal: React.FC<DynamicQrisModalProps> = ({
               </div>
             </div>
           </div>
-        )}
+          );
+        })()}
       </div>
     </div>
   );

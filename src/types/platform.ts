@@ -199,6 +199,7 @@ export interface QrisPaymentVerificationConfig {
   autoPollEnabled: boolean;
   pollIntervalSeconds: number;
   pollWindowMinutes: number;
+  qrisExpiryMinutes?: number;
   paymentReminders?: PaymentReminderScheduleConfig;
   merchantBilling?: MerchantBillingConfig;
   midtrans: {

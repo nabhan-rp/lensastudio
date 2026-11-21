@@ -1,7 +1,7 @@
 import React from 'react';
 import { AppLanguage, Merchant, PortfolioItem } from '../types/platform.ts';
 import { TRANSLATIONS } from '../i18n/translations.ts';
-import { Camera, MapPin, X } from 'lucide-react';
+import { Camera, Eye, EyeOff, MapPin, X } from 'lucide-react';
 
 interface PortfolioGalleryProps {
   items: PortfolioItem[];
@@ -48,6 +48,7 @@ export const PortfolioGallery: React.FC<PortfolioGalleryProps> = ({
   const t = TRANSLATIONS[language];
   const [selectedCategory, setSelectedCategory] = React.useState<string>('All');
   const [lightboxItem, setLightboxItem] = React.useState<PortfolioItem | null>(null);
+  const [showExifOverlay, setShowExifOverlay] = React.useState<boolean>(false);
 
   const categories = ['All', ...Array.from(new Set(items.map((i) => i.category)))];
   const filtered =
@@ -158,12 +159,71 @@ export const PortfolioGallery: React.FC<PortfolioGalleryProps> = ({
           </button>
 
           <div className="grid max-w-6xl w-full grid-cols-1 lg:grid-cols-12 gap-6 items-center">
-            <div className="lg:col-span-8 overflow-hidden rounded-xl bg-black">
+            <div className="lg:col-span-8 relative overflow-hidden rounded-xl bg-black">
+              <button
+                type="button"
+                aria-pressed={showExifOverlay}
+                onClick={() => setShowExifOverlay((v) => !v)}
+                className="absolute top-3.5 left-3.5 z-10 inline-flex items-center gap-1.5 rounded-lg border border-white/25 bg-black/75 px-3 py-1.5 text-xs font-medium text-white hover:bg-black/90 transition-colors backdrop-blur-xs whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {showExifOverlay ? (
+                  <EyeOff className="w-3.5 h-3.5 text-amber-400" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5 text-amber-400" />
+                )}
+                <span>
+                  {showExifOverlay
+                    ? language === 'id'
+                      ? 'Sembunyikan Metadata'
+                      : 'Hide Metadata'
+                    : language === 'id'
+                      ? 'Lihat Metadata'
+                      : 'View Metadata'}
+                </span>
+              </button>
+
               <ResilientPhoto
                 src={lightboxItem.imageUrl}
                 alt={lightboxItem.title}
                 className="max-h-[78vh] w-full object-contain mx-auto"
               />
+
+              {showExifOverlay && (
+                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/75 to-transparent px-5 pb-4 pt-10 text-white">
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-[11px] font-mono-tabular">
+                    <div>
+                      <div className="text-zinc-400 uppercase text-[10px]">Camera</div>
+                      <div className="font-semibold text-white truncate">
+                        {lightboxItem.cameraModel}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-400 uppercase text-[10px]">Lens</div>
+                      <div className="font-semibold text-white truncate">
+                        {lightboxItem.lens}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-400 uppercase text-[10px]">Aperture</div>
+                      <div className="font-semibold text-amber-300">
+                        {lightboxItem.aperture}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-400 uppercase text-[10px]">Shutter</div>
+                      <div className="font-semibold text-white">
+                        {lightboxItem.shutterSpeed}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-400 uppercase text-[10px]">ISO</div>
+                      <div className="font-semibold text-white">
+                        {lightboxItem.iso}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="lg:col-span-4 rounded-xl border border-white/15 bg-[#121215] p-6 text-white">

@@ -1279,6 +1279,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
               user={user}
               merchants={merchants}
               initialTickets={supportTickets}
+              embedded={true}
               onRefreshData={onRefreshData}
             />
           )}
@@ -2151,6 +2152,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
               user={user}
               merchants={merchants}
               initialTickets={supportTickets}
+              embedded={true}
               onRefreshData={onRefreshData}
             />
           )}
@@ -2376,6 +2378,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
         bookings={bookings}
         packages={packages}
         payments={payments}
+        paymentConfigJson={platformSettings?.paymentConfigJson}
         language={language}
         onClose={() => setDynamicQrisOpen(false)}
         onRefreshData={onRefreshData}

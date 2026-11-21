@@ -62,6 +62,26 @@
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes qris-scan-sweep {
+  0% {
+    transform: translateY(0%);
+    opacity: 0.35;
+  }
+  50% {
+    transform: translateY(156px);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translateY(0%);
+    opacity: 0.35;
+  }
+}
+
+.animate-qris-scan {
+  animation: qris-scan-sweep 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -3540,7 +3540,11 @@ apiRouter.get('/tickets', optionalAuth, async (req: AuthRequest, res) => {
       actor.role === 'merchant' ||
       actor.role === 'photographer' ||
       actor.role === 'staff';
-    const tickets = await listSupportTickets(canSeeAll ? undefined : req.user.uid);
+    const code = String(req.query.ticketCode || '').trim();
+    const rawTickets = await listSupportTickets(canSeeAll ? undefined : req.user.uid);
+    const tickets = code
+      ? rawTickets.filter((t) => t.ticketCode.toLowerCase().includes(code.toLowerCase()))
+      : rawTickets;
     res.json({ tickets });
   } catch (error: any) {
     res.status(resolveHttpErrorStatus(error)).json({

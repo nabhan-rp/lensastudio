@@ -1269,6 +1269,7 @@ export default function App() {
         user={user}
         environmentPolicy={data.environmentPolicy}
         aiConfig={aiConfig}
+        paymentConfigJson={data.platformSettings?.paymentConfigJson}
         onRefreshData={fetchBootstrap}
       />
 

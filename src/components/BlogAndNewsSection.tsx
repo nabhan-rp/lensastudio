@@ -109,6 +109,8 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
   const [submittingRating, setSubmittingRating] = React.useState(false);
   const [statusMessage, setStatusMessage] = React.useState('');
   const [errorMessage, setErrorMessage] = React.useState('');
+  const ratingSectionRef = React.useRef<HTMLDivElement | null>(null);
+  const focusRatingOnOpenRef = React.useRef(false);
 
   React.useEffect(() => {
     if (initialSlug) {
@@ -116,6 +118,16 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
       if (matched) setActivePostId(matched.id);
     }
   }, [initialSlug, posts]);
+
+  React.useEffect(() => {
+    if (activePostId && focusRatingOnOpenRef.current) {
+      focusRatingOnOpenRef.current = false;
+      const timer = window.setTimeout(() => {
+        ratingSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 120);
+      return () => window.clearTimeout(timer);
+    }
+  }, [activePostId]);
 
   const activePost = React.useMemo(
     () => posts.find((p) => p.id === activePostId) || null,
@@ -391,10 +403,11 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
     return isId ? 'Terbit Instan + Moderasi Staf' : 'Instant Publish + Moderation';
   };
 
-  const openArticle = (post: BlogPost) => {
+  const openArticle = (post: BlogPost, scrollToRating = false) => {
     setErrorMessage('');
     setStatusMessage('');
     setReplyingToId(null);
+    focusRatingOnOpenRef.current = scrollToRating;
     setActivePostId(post.id);
     if (onNavigate) {
       onNavigate(`/blog/${post.slug}`);
@@ -616,21 +629,35 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
                 </div>
               </div>
 
-              <div className="px-5 py-3.5 border-t border-[var(--border-hairline)] flex items-center justify-between text-xs text-[var(--text-muted)] font-mono-tabular">
-                <span>
-                  {stats.total > 0 ? `${stats.average.toFixed(1)} ★ (${stats.total})` : post.authorName}
-                  {' · '}
-                  {postReactions.length} ♥
-                </span>
-                <span className="flex items-center gap-1.5 text-[var(--text-primary)]">
-                  <MessageSquare className="w-3.5 h-3.5" />
-                  <span>{approvedCount}</span>
-                  {caps.canModerateComments && pendingCount > 0 && (
-                    <span className="text-amber-600 dark:text-amber-400">
-                      (+{pendingCount} pending)
-                    </span>
-                  )}
-                </span>
+              <div className="px-5 py-3.5 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)] font-mono-tabular">
+                <div className="flex items-center gap-2.5">
+                  <span>
+                    {stats.total > 0 ? `${stats.average.toFixed(1)} ★ (${stats.total})` : post.authorName}
+                    {' · '}
+                    {postReactions.length} ♥
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[var(--text-primary)]">
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>{approvedCount}</span>
+                    {caps.canModerateComments && pendingCount > 0 && (
+                      <span className="text-amber-600 dark:text-amber-400">
+                        (+{pendingCount})
+                      </span>
+                    )}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openArticle(post, true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] font-sans text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Star className="w-3 h-3 text-[var(--accent-primary)]" />
+                  <span>{isId ? 'Beri Rating & Balas' : 'Rate & Reply'}</span>
+                </button>
               </div>
             </article>
           );
@@ -730,7 +757,27 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
 
                 {/* Google Play-Style 5-Star Rating Distribution & Interactive Voter */}
                 {activeStats && (
-                  <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 grid grid-cols-1 sm:grid-cols-12 gap-6 items-center text-xs">
+                  <div
+                    ref={ratingSectionRef}
+                    className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 space-y-4 text-xs scroll-mt-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
+                      <h3 className="font-display text-sm font-semibold text-[var(--text-primary)]">
+                        {isId
+                          ? 'Penilaian Artikel (1–5 Bintang) & Diskusi Balasan'
+                          : 'Article Ratings (1–5 Stars) & Replies'}
+                      </h3>
+                      <span className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                        {activeStats.myRating > 0
+                          ? isId
+                            ? `Rating Anda: ${activeStats.myRating}/5 ★`
+                            : `Your rating: ${activeStats.myRating}/5 ★`
+                          : isId
+                            ? 'Klik bintang 1–5 untuk menilai'
+                            : 'Tap 1–5 stars to rate'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-6 items-center">
                     <div className="sm:col-span-4 space-y-1.5 text-center sm:text-left">
                       <div className="font-mono-tabular text-4xl font-bold text-[var(--text-primary)]">
                         {activeStats.total > 0 ? activeStats.average.toFixed(1) : '—'}
@@ -796,6 +843,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
                           </button>
                         ))}
                       </div>
+                    </div>
                     </div>
                   </div>
                 )}
