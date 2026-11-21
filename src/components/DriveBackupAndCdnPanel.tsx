@@ -10,12 +10,15 @@ import {
   StorageConfig,
 } from '../types/platform.ts';
 import {
+  authorizeWorkspaceScopes,
   clearIsolatedCdnSession,
+  DRIVE_BACKUP_SCOPES,
   getFirebaseIdToken,
+  getFriendlyAuthErrorMessage,
   getIsolatedCdnAccessToken,
   getWorkspaceAccessToken,
+  isFirebaseAuthCancellation,
   signInWithGoogleForCdnOnly,
-  signInWithGoogleSSO,
 } from '../lib/firebase.ts';
 import {
   Check,
@@ -232,7 +235,7 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
   const handleGoogleConnect = async () => {
     setConnectingGoogle(true);
     try {
-      const res = await signInWithGoogleSSO();
+      const res = await authorizeWorkspaceScopes(DRIVE_BACKUP_SCOPES);
       await fetch('/api/auth/session', {
         method: 'POST',
         headers: {
@@ -245,14 +248,22 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
         }),
       });
       setWorkspaceReady(Boolean(res.workspaceAccessToken || effectiveVaultStatus.linked));
-      onNotifyOk(
-        isId
-          ? 'Akun Google SSO & Backup Drive terhubung (drive.file + appDataFolder).'
-          : 'Google SSO & Backup Drive connected (app-managed files & private AppData).'
-      );
+      if (res.fallbackBasicOnly || !res.workspaceAccessToken) {
+        onNotifyErr(
+          isId
+            ? 'Login Google SSO berhasil, namun izin Drive Workspace belum disetujui.'
+            : 'Signed in with basic Google SSO, but Workspace Drive permissions were declined.'
+        );
+      } else {
+        onNotifyOk(
+          isId
+            ? 'Akun Google SSO & Backup Drive terhubung (drive.file + appDataFolder).'
+            : 'Google SSO & Backup Drive connected (app-managed files & private AppData).'
+        );
+      }
       await onRefreshData();
     } catch (err: any) {
-      onNotifyErr(err?.message || 'Google Sign-In failed');
+      onNotifyErr(getFriendlyAuthErrorMessage(err, language));
     } finally {
       setConnectingGoogle(false);
     }
@@ -292,7 +303,11 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
       );
       await onRefreshData();
     } catch (err: any) {
-      onNotifyErr(err?.message || 'Isolated CDN Google Sign-In failed');
+      onNotifyErr(
+        isFirebaseAuthCancellation(err)
+          ? getFriendlyAuthErrorMessage(err, language)
+          : err?.message || 'Isolated CDN Google Sign-In failed'
+      );
     } finally {
       setSavingVault(false);
     }

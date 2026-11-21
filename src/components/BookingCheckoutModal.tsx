@@ -14,7 +14,13 @@ import {
 } from '../types/platform.ts';
 import { formatCurrency, TRANSLATIONS } from '../i18n/translations.ts';
 import { checkCalendarFreeBusy, createShootCalendarEvent } from '../lib/workspace-client.ts';
-import { getWorkspaceAccessToken } from '../lib/firebase.ts';
+import {
+  authorizeWorkspaceScopes,
+  CALENDAR_SCOPES,
+  getFriendlyAuthErrorMessage,
+  getWorkspaceAccessToken,
+  isFirebaseAuthCancellation,
+} from '../lib/firebase.ts';
 import { Calendar, CheckCircle2, Clock, Download, ExternalLink, MapPin, QrCode, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
 
 interface BookingCheckoutModalProps {
@@ -1309,10 +1315,35 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
                 )}
 
                 {calendarSyncStatus === 'needs_auth' && !calendarSyncedLink && (
-                  <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300">
-                    {language === 'id'
-                      ? 'Auto-sync Google Calendar aktif, namun sesi Google Calendar Anda belum terotorisasi. Masuk dengan Google SSO di header untuk sinkronisasi otomatis.'
-                      : 'Google Calendar auto-sync was enabled, but Calendar permissions are not authorized yet. Sign in with Google SSO in the header to add this invite.'}
+                  <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2.5">
+                    <span>
+                      {language === 'id'
+                        ? 'Auto-sync Google Calendar aktif, namun izin Kalender belum diberikan pada sesi SSO dasar Anda.'
+                        : 'Google Calendar auto-sync is enabled, but Calendar permissions have not been granted on your session yet.'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setCalendarSyncError('');
+                        try {
+                          const ws = await authorizeWorkspaceScopes(CALENDAR_SCOPES);
+                          if (ws.workspaceAccessToken) {
+                            await handleSyncToGoogleCalendar();
+                            setCalendarSyncStatus('synced');
+                          }
+                        } catch (err) {
+                          if (!isFirebaseAuthCancellation(err)) {
+                            setCalendarSyncError(getFriendlyAuthErrorMessage(err, language));
+                          }
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>
+                        {language === 'id' ? 'Izinkan Google Calendar' : 'Authorize Google Calendar'}
+                      </span>
+                    </button>
                   </div>
                 )}
 

@@ -19,7 +19,9 @@ import {
   getDemoProfile,
   getDemoSessionToken,
   getFirebaseIdToken,
+  getFriendlyAuthErrorMessage,
   initFirebaseAuth,
+  isFirebaseAuthCancellation,
   signInWithGoogleSSO,
   signOutGoogle,
 } from './lib/firebase.ts';
@@ -35,7 +37,7 @@ import { ApiDocsPage } from './components/ApiDocsPage.tsx';
 import { FloatingFaqGemmaWidget } from './components/FloatingFaqGemmaWidget.tsx';
 import { DemoAccountSimulatorModal } from './components/DemoAccountSimulatorModal.tsx';
 import { AnalyticsInjector } from './components/AnalyticsInjector.tsx';
-import { ArrowRight, ArrowUpRight, Check, Globe, MapPin, Star, X } from 'lucide-react';
+import { AlertCircle, ArrowRight, ArrowUpRight, Check, Globe, MapPin, Star, X } from 'lucide-react';
 
 function normalizeRoutePath(pathname: string): string {
   const clean = pathname.replace(/\/+$/, '') || '/';
@@ -81,6 +83,10 @@ export default function App() {
 
   const [user, setUser] = React.useState<UserProfile | null>(() => getDemoProfile());
   const [isSigningIn, setIsSigningIn] = React.useState(false);
+  const [authNotice, setAuthNotice] = React.useState<{
+    message: string;
+    isCancellation: boolean;
+  } | null>(null);
   const [twoFactorModalOpen, setTwoFactorModalOpen] = React.useState(false);
   const [demoSimulatorOpen, setDemoSimulatorOpen] = React.useState(false);
   const [previewTenantDomain, setPreviewTenantDomain] = React.useState<string>(() => {
@@ -203,6 +209,7 @@ export default function App() {
 
   const handleSignIn = async () => {
     setIsSigningIn(true);
+    setAuthNotice(null);
     try {
       const result = await signInWithGoogleSSO();
       const res = await fetch('/api/auth/session', {
@@ -221,7 +228,14 @@ export default function App() {
         setUser(json.user);
       }
     } catch (err) {
-      console.error('Google sign in error:', err);
+      const cancelled = isFirebaseAuthCancellation(err);
+      if (!cancelled) {
+        console.warn('Google sign-in interrupted:', err);
+      }
+      setAuthNotice({
+        message: getFriendlyAuthErrorMessage(err, language),
+        isCancellation: cancelled,
+      });
     } finally {
       setIsSigningIn(false);
     }
@@ -446,6 +460,50 @@ export default function App() {
         onOpenTwoFactor={() => setTwoFactorModalOpen(true)}
         studioBrandName={brandDisplayName}
       />
+
+      {authNotice && (
+        <div
+          role="status"
+          className="border-b border-amber-500/35 bg-amber-500/10 px-6 py-2.5 text-xs text-[var(--text-primary)]"
+        >
+          <div className="mx-auto max-w-[1360px] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>{authNotice.message}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleSignIn}
+                disabled={isSigningIn}
+                className="px-2.5 py-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] font-medium hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {language === 'id' ? 'Coba Lagi' : 'Try Again'}
+              </button>
+              {demoAuthAvailable && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthNotice(null);
+                    setDemoSimulatorOpen(true);
+                  }}
+                  className="px-2.5 py-1 rounded-md bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {language === 'id' ? 'Masuk Akun Demo' : 'Use Demo Account'}
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Dismiss auth notice"
+                onClick={() => setAuthNotice(null)}
+                className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {data.resolvedTenant && data.resolvedTenant.matchedBy !== 'platform_default' && (
         <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-2 text-xs">

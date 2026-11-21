@@ -19,11 +19,19 @@ const cdnApp =
   initializeApp(firebaseConfig, 'lensastudio-cdn-auth');
 export const cdnAuth = getAuth(cdnApp);
 
-export const WORKSPACE_SCOPES = [
+export const CALENDAR_SCOPES = [
   'https://www.googleapis.com/auth/calendar.events',
   'https://www.googleapis.com/auth/calendar.freebusy',
+];
+
+export const DRIVE_BACKUP_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
   'https://www.googleapis.com/auth/drive.appdata',
+];
+
+export const WORKSPACE_SCOPES = [
+  ...CALENDAR_SCOPES,
+  ...DRIVE_BACKUP_SCOPES,
   'https://www.googleapis.com/auth/gmail.send',
   'https://www.googleapis.com/auth/tasks',
   'https://www.googleapis.com/auth/forms.body.readonly',
@@ -31,15 +39,12 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/contacts.readonly',
 ];
 
-const CDN_ONLY_SCOPES = [
-  'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/drive.appdata',
-];
+const CDN_ONLY_SCOPES = [...DRIVE_BACKUP_SCOPES];
 
+// Primary Google SSO requests basic profile + email identity only, preventing
+// upfront auth/user-cancelled ("IdP denied access") errors from restricted Workspace scopes.
 const googleProvider = new GoogleAuthProvider();
-for (const scope of WORKSPACE_SCOPES) {
-  googleProvider.addScope(scope);
-}
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Strict in-memory token caches (never persisted to localStorage/sessionStorage)
 let cachedWorkspaceAccessToken: string | null = null;
@@ -47,6 +52,41 @@ let cachedCdnAccessToken: string | null = null;
 let cachedDemoSessionToken: string | null = null;
 let cachedDemoProfile: UserProfile | null = null;
 let isSigningIn = false;
+
+export const isFirebaseAuthCancellation = (err: unknown): boolean => {
+  const code = String((err as any)?.code || '');
+  const msg = String((err as any)?.message || '');
+  return (
+    code === 'auth/user-cancelled' ||
+    code === 'auth/popup-closed-by-user' ||
+    code === 'auth/cancelled-popup-request' ||
+    msg.includes('auth/user-cancelled') ||
+    msg.includes('IdP denied access')
+  );
+};
+
+export const getFriendlyAuthErrorMessage = (
+  err: unknown,
+  language: 'id' | 'en' = 'id'
+): string => {
+  const code = String((err as any)?.code || '');
+  if (isFirebaseAuthCancellation(err)) {
+    return language === 'id'
+      ? 'Login Google dibatalkan atau izin belum disetujui. Silakan coba lagi atau gunakan Akun Demo.'
+      : 'Google Sign-In was cancelled or permission was declined. You can retry anytime or use a Demo account.';
+  }
+  if (code === 'auth/popup-blocked') {
+    return language === 'id'
+      ? 'Popup login diblokir oleh browser. Izinkan pop-up untuk melanjutkan masuk dengan Google.'
+      : 'Sign-in popup was blocked by your browser. Please allow pop-ups and try again.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return language === 'id'
+      ? 'Domain aplikasi ini belum diizinkan pada Firebase Auth Authorized Domains.'
+      : 'This domain is not listed in Firebase Auth Authorized Domains.';
+  }
+  return (err as any)?.message || (language === 'id' ? 'Gagal masuk dengan Google.' : 'Google Sign-In failed.');
+};
 
 export const initFirebaseAuth = (
   onUserChange: (user: User | null, workspaceToken: string | null) => void
@@ -70,13 +110,61 @@ export const signInWithGoogleSSO = async (): Promise<{
     cachedDemoProfile = null;
     const result = await signInWithPopup(auth, googleProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
-    cachedWorkspaceAccessToken = credential?.accessToken ?? null;
+    if (credential?.accessToken) {
+      cachedWorkspaceAccessToken = credential.accessToken;
+    }
     const idToken = await result.user.getIdToken();
     return {
       user: result.user,
       idToken,
       workspaceAccessToken: cachedWorkspaceAccessToken,
     };
+  } finally {
+    isSigningIn = false;
+  }
+};
+
+/**
+ * Incremental Google Workspace scope authorization (e.g. Calendar or Drive Backup).
+ * Preserves existing signed-in SSO session if denied, and falls back to basic SSO
+ * if the user was not signed in yet and declined sensitive Workspace scopes.
+ */
+export const authorizeWorkspaceScopes = async (
+  scopes: string[] = CALENDAR_SCOPES
+): Promise<{
+  user: User;
+  idToken: string;
+  workspaceAccessToken: string | null;
+  fallbackBasicOnly: boolean;
+}> => {
+  const wasSignedIn = Boolean(auth.currentUser);
+  const wsProvider = new GoogleAuthProvider();
+  for (const scope of scopes) {
+    wsProvider.addScope(scope);
+  }
+  wsProvider.setCustomParameters({
+    include_granted_scopes: 'true',
+    ...(auth.currentUser?.email ? { login_hint: auth.currentUser.email } : { prompt: 'select_account' }),
+  });
+
+  try {
+    isSigningIn = true;
+    const result = await signInWithPopup(auth, wsProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    cachedWorkspaceAccessToken = credential?.accessToken ?? cachedWorkspaceAccessToken;
+    const idToken = await result.user.getIdToken();
+    return {
+      user: result.user,
+      idToken,
+      workspaceAccessToken: cachedWorkspaceAccessToken,
+      fallbackBasicOnly: false,
+    };
+  } catch (err) {
+    if (!wasSignedIn && isFirebaseAuthCancellation(err)) {
+      const basic = await signInWithGoogleSSO();
+      return { ...basic, fallbackBasicOnly: true };
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }
