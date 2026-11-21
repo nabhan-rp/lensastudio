@@ -101,6 +101,9 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
   const [sseConnected, setSseConnected] = React.useState(false);
   const [calendarConfirmOpen, setCalendarConfirmOpen] = React.useState(false);
   const [calendarSyncedLink, setCalendarSyncedLink] = React.useState('');
+  const [amountMode, setAmountMode] = React.useState<'auto' | 'custom'>('auto');
+  const [customAmountIdr, setCustomAmountIdr] = React.useState<number>(500000);
+  const [regeneratingQris, setRegeneratingQris] = React.useState(false);
 
   React.useEffect(() => {
     if (initialMerchantId) setMerchantId(initialMerchantId);
@@ -114,6 +117,13 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
       if (firstPkg) setPackageId(firstPkg.id);
     }
   }, [merchantId, initialPackageId, packages]);
+
+  React.useEffect(() => {
+    const pkg = packages.find((p) => p.id === packageId) || packages.find((p) => p.merchantId === merchantId);
+    if (pkg && pkg.priceIdr > 0) {
+      setCustomAmountIdr(Math.max(1000, Math.round(pkg.priceIdr * 0.5)));
+    }
+  }, [packageId, merchantId, packages]);
 
   React.useEffect(() => {
     if (user) {
@@ -250,6 +260,11 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
           notes,
           currency: gateway === 'stripe' ? 'USD' : currency,
           gateway,
+          amountMode: gateway === 'stripe' ? 'auto' : amountMode,
+          customAmountIdr:
+            gateway !== 'stripe' && amountMode === 'custom'
+              ? Math.max(1000, Math.round(customAmountIdr || selectedPkg.priceIdr))
+              : undefined,
         }),
       });
       const data = await res.json();
@@ -331,12 +346,57 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
     }
   };
 
+  const handleRegenerateQris = async (nextMode: 'auto' | 'custom', overrideAmountIdr?: number) => {
+    if (!createdOrder) return;
+    setRegeneratingQris(true);
+    setErrorMsg('');
+    try {
+      const targetNominal =
+        nextMode === 'custom'
+          ? Math.max(1000, Math.round(overrideAmountIdr ?? customAmountIdr))
+          : undefined;
+      const res = await fetch(`/api/payments/${createdOrder.payment.id}/regenerate-qris`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bookingCode: createdOrder.booking.bookingCode,
+          amountMode: nextMode,
+          customAmountIdr: targetNominal,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to regenerate dynamic QRIS');
+      setAmountMode(nextMode);
+      if (typeof data.amountIdr === 'number') {
+        setCustomAmountIdr(data.amountIdr);
+      }
+      setCreatedOrder((prev) =>
+        prev
+          ? {
+              ...prev,
+              payment: data.payment,
+              qrDataUrl: data.qrDataUrl || prev.qrDataUrl,
+            }
+          : prev
+      );
+      setPollingStatusMsg(
+        `QRIS Tag 54 regenerated (${formatCurrency(data.amountIdr, undefined, 'IDR')})`
+      );
+      await onRefreshData();
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Unable to regenerate dynamic QRIS');
+    } finally {
+      setRegeneratingQris(false);
+    }
+  };
+
   const resetAndClose = () => {
     setCreatedOrder(null);
     setSettled(false);
     setPollingStatusMsg('');
     setCalendarSyncedLink('');
     setErrorMsg('');
+    setAmountMode('auto');
     onClose();
   };
 
@@ -622,6 +682,82 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
               </div>
             </div>
 
+            {/* Dynamic QRIS Amount Mode (Auto Service Price vs Custom / DP like WHMCS) */}
+            {gateway !== 'stripe' && selectedPkg && (
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[var(--text-primary)]">
+                    {language === 'id'
+                      ? 'Nominal Tagihan & Dynamic QRIS (WHMCS)'
+                      : 'Dynamic QRIS Billing Nominal (WHMCS)'}
+                  </span>
+                  <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setAmountMode('auto')}
+                      className={`px-2.5 py-1 rounded-md whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                        amountMode === 'auto'
+                          ? 'bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold'
+                          : 'text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {language === 'id' ? 'Auto (Harga Jasa)' : 'Auto (Service Price)'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAmountMode('custom')}
+                      className={`px-2.5 py-1 rounded-md whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                        amountMode === 'custom'
+                          ? 'bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold'
+                          : 'text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {language === 'id' ? 'Custom Nominal / DP' : 'Custom Nominal / DP'}
+                    </button>
+                  </div>
+                </div>
+
+                {amountMode === 'custom' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCustomAmountIdr(Math.max(1000, Math.round(selectedPkg.priceIdr * 0.3)))}
+                        className="px-2.5 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px] font-mono-tabular hover:bg-[var(--bg-canvas)] whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        30% DP
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCustomAmountIdr(Math.max(1000, Math.round(selectedPkg.priceIdr * 0.5)))}
+                        className="px-2.5 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px] font-mono-tabular hover:bg-[var(--bg-canvas)] whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        50% DP
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCustomAmountIdr(selectedPkg.priceIdr)}
+                        className="px-2.5 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px] font-mono-tabular hover:bg-[var(--bg-canvas)] whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Full
+                      </button>
+                    </div>
+                    <div>
+                      <input
+                        type="number"
+                        min={1000}
+                        step={10000}
+                        value={customAmountIdr}
+                        onChange={(e) => setCustomAmountIdr(Number(e.target.value))}
+                        aria-label="Custom QRIS nominal IDR"
+                        className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-mono-tabular"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-medium text-[var(--text-muted)] mb-1.5">
                 {t.notesLabel}
@@ -636,11 +772,19 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
 
             <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-4">
               <div>
-                <span className="text-xs text-[var(--text-muted)]">Total</span>
+                <span className="text-xs text-[var(--text-muted)]">
+                  {amountMode === 'custom' && gateway !== 'stripe'
+                    ? language === 'id'
+                      ? 'Total QRIS Saat Ini (Custom / DP)'
+                      : 'QRIS Due Now (Custom / DP)'
+                    : 'Total'}
+                </span>
                 <div className="font-mono-tabular text-lg font-semibold">
                   {selectedPkg
                     ? formatCurrency(
-                        selectedPkg.priceIdr,
+                        amountMode === 'custom' && gateway !== 'stripe'
+                          ? Math.max(1000, Math.round(customAmountIdr || selectedPkg.priceIdr))
+                          : selectedPkg.priceIdr,
                         selectedPkg.priceUsd,
                         gateway === 'stripe' ? 'USD' : currency
                       )
@@ -650,7 +794,7 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
               <button
                 type="submit"
                 disabled={submitting}
-                className="px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 transition-opacity cursor-pointer"
+                className="px-5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {submitting ? 'Processing...' : t.submitBooking}
               </button>
@@ -673,17 +817,26 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
                 </div>
               )}
 
-              <div className="space-y-2 text-sm flex-1">
+              <div className="space-y-2.5 text-sm flex-1 w-full">
                 <div className="font-mono-tabular text-xs text-[var(--text-muted)]">
                   {createdOrder.booking.bookingCode} · {createdOrder.payment.gateway.toUpperCase()}
                 </div>
                 <div className="font-mono-tabular text-2xl font-bold">
-                  {formatCurrency(
-                    createdOrder.booking.totalAmountIdr,
-                    createdOrder.booking.totalAmountUsd,
-                    createdOrder.payment.currency
-                  )}
+                  {createdOrder.payment.currency === 'USD'
+                    ? formatCurrency(
+                        createdOrder.booking.totalAmountIdr,
+                        createdOrder.payment.amount,
+                        'USD'
+                      )
+                    : formatCurrency(createdOrder.payment.amount, undefined, 'IDR')}
                 </div>
+                {createdOrder.payment.currency !== 'USD' &&
+                  createdOrder.payment.amount !== createdOrder.booking.totalAmountIdr && (
+                    <div className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                      {language === 'id' ? 'Nilai Paket Penuh:' : 'Full Package Value:'}{' '}
+                      {formatCurrency(createdOrder.booking.totalAmountIdr, undefined, 'IDR')}
+                    </div>
+                  )}
                 <p className="text-xs text-[var(--text-muted)] leading-relaxed">
                   {t.qrisInstruction}
                 </p>
@@ -696,6 +849,93 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
                       {createdOrder.payment.qrisPayload}
                     </p>
                   </details>
+                )}
+                {!settled && createdOrder.payment.gateway !== 'stripe' && (
+                  <div className="mt-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-[var(--text-primary)]">
+                        {language === 'id'
+                          ? 'Regenerate Dynamic QRIS (Auto / Custom DP)'
+                          : 'Regenerate Dynamic QRIS (Auto / Custom DP)'}
+                      </span>
+                      <div className="inline-flex rounded border border-[var(--border-hairline)] p-0.5 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => handleRegenerateQris('auto')}
+                          disabled={regeneratingQris}
+                          className={`px-2 py-0.5 rounded whitespace-nowrap shrink-0 cursor-pointer ${
+                            amountMode === 'auto'
+                              ? 'bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold'
+                              : 'text-[var(--text-muted)]'
+                          }`}
+                        >
+                          Auto Jasa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAmountMode('custom')}
+                          disabled={regeneratingQris}
+                          className={`px-2 py-0.5 rounded whitespace-nowrap shrink-0 cursor-pointer ${
+                            amountMode === 'custom'
+                              ? 'bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold'
+                              : 'text-[var(--text-muted)]'
+                          }`}
+                        >
+                          Custom / DP
+                        </button>
+                      </div>
+                    </div>
+
+                    {amountMode === 'custom' && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={regeneratingQris}
+                          onClick={() =>
+                            handleRegenerateQris(
+                              'custom',
+                              Math.max(1000, Math.round(createdOrder.booking.totalAmountIdr * 0.3))
+                            )
+                          }
+                          className="px-2 py-1 rounded border border-[var(--border-hairline)] text-[10px] font-mono-tabular hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          30% DP
+                        </button>
+                        <button
+                          type="button"
+                          disabled={regeneratingQris}
+                          onClick={() =>
+                            handleRegenerateQris(
+                              'custom',
+                              Math.max(1000, Math.round(createdOrder.booking.totalAmountIdr * 0.5))
+                            )
+                          }
+                          className="px-2 py-1 rounded border border-[var(--border-hairline)] text-[10px] font-mono-tabular hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          50% DP
+                        </button>
+                        <input
+                          type="number"
+                          min={1000}
+                          step={10000}
+                          value={customAmountIdr}
+                          onChange={(e) => setCustomAmountIdr(Number(e.target.value))}
+                          className="w-28 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] font-mono-tabular"
+                        />
+                        <button
+                          type="button"
+                          disabled={regeneratingQris}
+                          onClick={() => handleRegenerateQris('custom', customAmountIdr)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${regeneratingQris ? 'animate-spin' : ''}`}
+                          />
+                          <span>{regeneratingQris ? '...' : 'Regenerate QRIS'}</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

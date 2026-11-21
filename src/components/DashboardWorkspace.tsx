@@ -38,6 +38,13 @@ import { QrisVerificationPanel } from './QrisVerificationPanel.tsx';
 import { WhatsappGatewayPanel } from './WhatsappGatewayPanel.tsx';
 import { FinancialSummaryWidget } from './FinancialSummaryWidget.tsx';
 import { InvoicePreviewModal } from './InvoicePreviewModal.tsx';
+import { AdminCalendarPanel, QuickUpdateBookingPayload } from './AdminCalendarPanel.tsx';
+import { PaymentReminderWorkerPanel } from './PaymentReminderWorkerPanel.tsx';
+import { DynamicQrisModal } from './DynamicQrisModal.tsx';
+import { BusinessOwnerPanel } from './BusinessOwnerPanel.tsx';
+import { CreateMerchantModal } from './CreateMerchantModal.tsx';
+import { MerchantBillingPanel } from './MerchantBillingPanel.tsx';
+import { BulkAccountingMigrationCard } from './BulkAccountingMigrationCard.tsx';
 import {
   AlertTriangle,
   Archive,
@@ -51,10 +58,45 @@ import {
   Lock,
   Mail,
   Palette,
+  Plus,
   Printer,
+  QrCode,
   Sliders,
   Star,
 } from 'lucide-react';
+
+class PanelErrorBoundary extends React.Component<
+  { fallbackTitle?: string; children: React.ReactNode },
+  { hasError: boolean; errorMsg: string }
+> {
+  constructor(props: { fallbackTitle?: string; children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, errorMsg: '' };
+  }
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, errorMsg: error?.message || 'Unexpected UI render error' };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-6 text-xs text-red-700 dark:text-red-300 space-y-2">
+          <div className="font-semibold text-sm">
+            {this.props.fallbackTitle || 'Panel Recovery Mode'}
+          </div>
+          <p>{this.state.errorMsg}</p>
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false, errorMsg: '' })}
+            className="px-3 py-1.5 rounded-lg border border-red-500/40 bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold cursor-pointer"
+          >
+            Retry Render
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 interface DashboardWorkspaceProps {
   language: AppLanguage;
@@ -106,20 +148,30 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   onTenancyUpdated,
 }) => {
   const t = TRANSLATIONS[language].dashboard;
-  const resolveDefaultWorkspaceTab = (): 'customer' | 'photographer' | 'admin' => {
-    if (!user) return 'admin';
-    if (user.role === 'super_admin' || user.role === 'admin') return 'admin';
+  const resolveDefaultWorkspaceTab = (): 'customer' | 'photographer' | 'business_owner' | 'admin' => {
+    if (!user) return 'business_owner';
+    if (user.role === 'super_admin') return 'admin';
+    if (user.role === 'admin') return 'business_owner';
     if (user.role === 'staff' && user.staffDepartment === 'tech_support') return 'admin';
     if (user.role === 'merchant' || user.role === 'photographer' || user.role === 'staff') {
       return 'photographer';
     }
     return 'customer';
   };
-  const [activeRoleTab, setActiveRoleTab] = React.useState<'customer' | 'photographer' | 'admin'>(
-    resolveDefaultWorkspaceTab
-  );
+  const [activeRoleTab, setActiveRoleTab] = React.useState<
+    'customer' | 'photographer' | 'business_owner' | 'admin'
+  >(resolveDefaultWorkspaceTab);
   const [adminSubTab, setAdminSubTab] = React.useState<
-    'overview' | 'gateways' | 'reports' | 'infra' | 'domains' | 'kyc_rbac' | 'theme' | 'audit'
+    | 'overview'
+    | 'billing'
+    | 'calendar'
+    | 'gateways'
+    | 'reports'
+    | 'infra'
+    | 'domains'
+    | 'kyc_rbac'
+    | 'theme'
+    | 'audit'
   >('overview');
 
   const [selectedMerchantId, setSelectedMerchantId] = React.useState<number>(merchants[0]?.id || 1);
@@ -159,6 +211,9 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   const [batchExportLoading, setBatchExportLoading] = React.useState<'' | 'pdf' | 'zip' | 'csv'>('');
   const [downloadingInvoiceId, setDownloadingInvoiceId] = React.useState<number | null>(null);
   const [previewInvoiceBooking, setPreviewInvoiceBooking] = React.useState<Booking | null>(null);
+  const [dynamicQrisOpen, setDynamicQrisOpen] = React.useState(false);
+  const [dynamicQrisBookingId, setDynamicQrisBookingId] = React.useState<number | null>(null);
+  const [createMerchantOpen, setCreateMerchantOpen] = React.useState(false);
 
   // Admin RBAC users list
   const [usersList, setUsersList] = React.useState<UserProfile[]>([]);
@@ -336,6 +391,33 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
       await onRefreshData();
     } catch (err: any) {
       notifyErr(err.message);
+    }
+  };
+
+  const handleQuickUpdateBooking = async (
+    booking: Booking,
+    updates: QuickUpdateBookingPayload
+  ) => {
+    try {
+      const token = await requireSignedInToken();
+      const res = await fetch(`/api/bookings/${booking.id}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(updates),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to update booking');
+      notifyOk(
+        `Quick Edit saved for ${booking.bookingCode}${
+          updates.sessionDate ? ` (${updates.sessionDate})` : ''
+        }.`
+      );
+      await onRefreshData();
+    } catch (err: any) {
+      notifyErr(err.message || 'Quick Edit update failed');
     }
   };
 
@@ -589,7 +671,8 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
             [
               { id: 'customer', label: t.roleCustomer },
               { id: 'photographer', label: language === 'id' ? 'Merchant / Fotografer / Kru' : 'Merchant / Photographer / Crew' },
-              { id: 'admin', label: language === 'id' ? 'Super Admin & Owner' : 'Super Admin / Business Admin' },
+              { id: 'business_owner', label: language === 'id' ? 'Pemilik Bisnis / Business Owner' : 'Business Owner' },
+              { id: 'admin', label: language === 'id' ? 'Super Admin & Owner Server' : 'Super Admin & Server' },
             ] as const
           ).map((r) => (
             <button
@@ -1058,37 +1141,125 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
         </div>
       )}
 
-      {/* ==================== 3. COMPREHENSIVE ADMIN CONSOLE ==================== */}
+      {/* ==================== 3. BUSINESS OWNER / MULTI-BRANCH ADMIN CONSOLE ==================== */}
+      {activeRoleTab === 'business_owner' && (
+        <div className="space-y-8">
+          <BusinessOwnerPanel
+            language={language}
+            currency={currency}
+            merchants={merchants}
+            packages={packages}
+            bookings={bookings}
+            payments={payments}
+            batchExportLoading={batchExportLoading}
+            onQuickBatchExport={handleBatchExportAccounting}
+            onOpenCreateMerchant={() => setCreateMerchantOpen(true)}
+            onManageBranchCrew={(mId) => {
+              setSelectedMerchantId(mId);
+              setActiveRoleTab('photographer');
+            }}
+            onPreviewInvoice={(b) => setPreviewInvoiceBooking(b)}
+            onDownloadInvoicePdf={handleDownloadInvoicePdf}
+            onOpenDynamicQris={(bId) => {
+              setDynamicQrisBookingId(bId ?? null);
+              setDynamicQrisOpen(true);
+            }}
+            onNotifyOk={notifyOk}
+            onNotifyErr={notifyErr}
+          />
+
+          <AdminCalendarPanel
+            language={language}
+            currency={currency}
+            bookings={bookings}
+            merchants={merchants}
+            packages={packages}
+            usersList={usersList}
+            onPreviewInvoice={(b) => setPreviewInvoiceBooking(b)}
+            onOpenDynamicQris={(b) => {
+              setDynamicQrisBookingId(b.id);
+              setDynamicQrisOpen(true);
+            }}
+            onCancelBooking={(b) => handleBookingLifecycle(b, 'cancelled')}
+            onQuickUpdateBooking={handleQuickUpdateBooking}
+          />
+        </div>
+      )}
+
+      {/* ==================== 4. COMPREHENSIVE SUPER ADMIN & SERVER CONSOLE ==================== */}
       {activeRoleTab === 'admin' && (
         <div className="space-y-6">
           {/* Sub-navigation */}
-          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-hairline)] pb-4 text-xs">
-            {(
-              [
-                { id: 'overview', label: 'Cross-Merchant Ledger & Analytics' },
-                { id: 'gateways', label: 'QRIS Webhooks & WhatsApp' },
-                { id: 'reports', label: 'Monthly Auto-Reports' },
-                { id: 'infra', label: 'Env, DB, Storage & SMTP' },
-                { id: 'domains', label: `Custom Domains & SSL (${tenantDomains.length})` },
-                { id: 'kyc_rbac', label: 'e-KYC, Blog Policy & 7-Tier RBAC' },
-                { id: 'theme', label: 'Multi-Theme CSS & XML' },
-                { id: 'audit', label: 'Dispatch & Audit Logs' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setAdminSubTab(tab.id)}
-                className={`px-3 py-1.5 rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  adminSubTab === tab.id
-                    ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold'
-                    : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-4 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  { id: 'overview', label: 'Cross-Merchant Ledger & Analytics' },
+                  { id: 'billing', label: 'Merchant Billing (B2B/B2C)' },
+                  { id: 'calendar', label: 'Calendar & Conflicts' },
+                  { id: 'gateways', label: 'QRIS, WhatsApp & Workers' },
+                  { id: 'reports', label: 'Monthly Auto-Reports & Migration' },
+                  { id: 'infra', label: 'Env, DB, Storage & SMTP' },
+                  { id: 'domains', label: `Custom Domains & SSL (${tenantDomains.length})` },
+                  { id: 'kyc_rbac', label: 'e-KYC, Blog Policy & 7-Tier RBAC' },
+                  { id: 'theme', label: 'Multi-Theme CSS & XML' },
+                  { id: 'audit', label: 'Dispatch & Audit Logs' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setAdminSubTab(tab.id)}
+                  className={`px-3 py-1.5 rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    adminSubTab === tab.id
+                      ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setCreateMerchantOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold hover:opacity-90 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Create Merchant</span>
+            </button>
           </div>
+
+          {/* Super-Admin: Merchant SaaS Billing & Usage Invoicing Portal */}
+          {adminSubTab === 'billing' && (
+            <MerchantBillingPanel
+              language={language}
+              merchants={merchants}
+              onRefreshData={onRefreshData}
+              onNotifyOk={notifyOk}
+              onNotifyErr={notifyErr}
+            />
+          )}
+
+          {/* Admin: Calendar & Double-Booking Guard */}
+          {adminSubTab === 'calendar' && (
+            <AdminCalendarPanel
+              language={language}
+              currency={currency}
+              bookings={bookings}
+              merchants={merchants}
+              packages={packages}
+              usersList={usersList}
+              onPreviewInvoice={(b) => setPreviewInvoiceBooking(b)}
+              onOpenDynamicQris={(b) => {
+                setDynamicQrisBookingId(b.id);
+                setDynamicQrisOpen(true);
+              }}
+              onCancelBooking={(b) => handleBookingLifecycle(b, 'cancelled')}
+              onQuickUpdateBooking={handleQuickUpdateBooking}
+            />
+          )}
 
           {/* Admin: Overview & Cross-Merchant Transactions */}
           {adminSubTab === 'overview' && (
@@ -1111,13 +1282,26 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
               />
 
               <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
-                <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border-hairline)]">
+                <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-[var(--border-hairline)]">
                   <h3 className="font-display text-sm font-semibold">
                     Cross-Merchant Transaction Monitor
                   </h3>
-                  <span className="font-mono-tabular text-xs text-[var(--text-muted)]">
-                    {payments.length} transactions
-                  </span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDynamicQrisBookingId(bookings[0]?.id || null);
+                        setDynamicQrisOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] text-xs font-semibold hover:opacity-90 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span>Generate Dynamic QRIS</span>
+                    </button>
+                    <span className="font-mono-tabular text-xs text-[var(--text-muted)]">
+                      {payments.length} transactions
+                    </span>
+                  </div>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
@@ -1149,6 +1333,17 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                             <td className="px-4 py-3 text-right">
                               {linkedBooking ? (
                                 <div className="inline-flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDynamicQrisBookingId(linkedBooking.id);
+                                      setDynamicQrisOpen(true);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    <QrCode className="w-3 h-3" />
+                                    <span>QRIS</span>
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={() => setPreviewInvoiceBooking(linkedBooking)}
@@ -1202,6 +1397,15 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                 language={language}
                 merchants={merchants}
                 whatsappConfigJson={platformSettings.whatsappConfigJson}
+                onRefreshData={onRefreshData}
+                onNotifyOk={notifyOk}
+                onNotifyErr={notifyErr}
+              />
+              <PaymentReminderWorkerPanel
+                language={language}
+                paymentConfigJson={platformSettings.paymentConfigJson || ''}
+                merchants={merchants}
+                bookings={bookings}
                 onRefreshData={onRefreshData}
                 onNotifyOk={notifyOk}
                 onNotifyErr={notifyErr}
@@ -1398,6 +1602,13 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                   </button>
                 </div>
               </div>
+
+              <BulkAccountingMigrationCard
+                language={language}
+                merchants={merchants}
+                onNotifyOk={notifyOk}
+                onNotifyErr={notifyErr}
+              />
             </div>
           )}
 
@@ -1778,18 +1989,20 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
 
           {/* Admin: SaaS Multi-Tenant Custom Domains, DNS, SSL & Proxy Exporter */}
           {adminSubTab === 'domains' && (
-            <CustomDomainPanel
-              language={language}
-              merchants={merchants}
-              domains={tenantDomains}
-              errorLogs={domainErrorLogs}
-              onPreviewTenantDomain={(domain) => {
-                if (onPreviewTenantDomain) onPreviewTenantDomain(domain);
-              }}
-              onRefreshData={onRefreshData}
-              onNotifyOk={notifyOk}
-              onNotifyErr={notifyErr}
-            />
+            <PanelErrorBoundary fallbackTitle="Custom Domains & SSL Panel Recovery">
+              <CustomDomainPanel
+                language={language}
+                merchants={merchants}
+                domains={tenantDomains}
+                errorLogs={domainErrorLogs}
+                onPreviewTenantDomain={(domain) => {
+                  if (onPreviewTenantDomain) onPreviewTenantDomain(domain);
+                }}
+                onRefreshData={onRefreshData}
+                onNotifyOk={notifyOk}
+                onNotifyErr={notifyErr}
+              />
+            </PanelErrorBoundary>
           )}
 
           {/* Admin & Super Admin: External KYC Governance, Blog Policy & 7-Tier RBAC */}
@@ -2017,6 +2230,32 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
         onNotifyOk={notifyOk}
         onNotifyErr={notifyErr}
         onRefreshData={onRefreshData}
+      />
+
+      <DynamicQrisModal
+        isOpen={dynamicQrisOpen}
+        initialBookingId={dynamicQrisBookingId}
+        merchants={merchants}
+        bookings={bookings}
+        packages={packages}
+        payments={payments}
+        language={language}
+        onClose={() => setDynamicQrisOpen(false)}
+        onRefreshData={onRefreshData}
+        onNotifyOk={notifyOk}
+        onNotifyErr={notifyErr}
+      />
+
+      <CreateMerchantModal
+        isOpen={createMerchantOpen}
+        language={language}
+        onClose={() => setCreateMerchantOpen(false)}
+        onCreated={async (created) => {
+          setSelectedMerchantId(created.id);
+          await onRefreshData();
+        }}
+        onNotifyOk={notifyOk}
+        onNotifyErr={notifyErr}
       />
     </section>
   );

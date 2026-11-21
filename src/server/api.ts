@@ -10,6 +10,7 @@ import {
   createBookingWithPayment,
   createCustomerReview,
   createKycSubmission,
+  createMerchantRecord,
   createPackageItem,
   createPortfolioEntry,
   createTenantDomain,
@@ -36,11 +37,13 @@ import {
   updateBlogPostStatus,
   updateBookingStatusAndDelivery,
   updateKycSubmissionStatus,
+  updatePendingPaymentQris,
   updatePlatformSettings,
   updateUserRole,
   updateUserTwoFactor,
   upsertUserSession,
 } from '../db/repository.ts';
+import { generateDynamicQrisPayload } from '../lib/qris.ts';
 import {
   attachGlobalPaymentsSseStream,
   attachPaymentSseStream,
@@ -58,12 +61,25 @@ import {
   renderWhatsappTemplate,
 } from './whatsapp-gateway.ts';
 import {
+  buildSequentialInvoiceNumber,
   buildWhmcsInvoiceRecord,
   generateAccountingCsv,
   generateBatchInvoicesZipBuffer,
   generateBatchMergedPdfBuffer,
   generateSingleInvoicePdfBuffer,
 } from './invoice-pdf.ts';
+import {
+  parsePaymentReminderSchedule,
+  runPaymentRemindersSweep,
+} from './payment-reminders.ts';
+import {
+  PLAN_TIER_PRESETS,
+  computeMonthlyMerchantUsage,
+  generateUsageInvoicesForMonth,
+  parseMerchantBillingConfig,
+  saveMerchantBillingConfig,
+} from './merchant-billing.ts';
+import { generateBulkAccountingZip } from './bulk-export.ts';
 import {
   VALID_ENV_MODES,
   getBootAppEnv,
@@ -459,6 +475,11 @@ apiRouter.post('/bookings', optionalAuth, async (req: AuthRequest, res) => {
       return res.status(409).json({ error: 'Selected date and time slot is already booked' });
     }
 
+    const customAmountIdr =
+      body.amountMode === 'custom' && Number(body.customAmountIdr) >= 1000
+        ? Math.round(Number(body.customAmountIdr))
+        : undefined;
+
     const result = await createBookingWithPayment({
       merchantId,
       customerUid: req.user?.uid || `guest-${Date.now()}`,
@@ -477,6 +498,7 @@ apiRouter.post('/bookings', optionalAuth, async (req: AuthRequest, res) => {
         ? body.gateway
         : 'qris_gopay',
       notes: String(body.notes || ''),
+      customAmountIdr,
     });
 
     const qrDataUrl = result.payment.qrisPayload
@@ -778,13 +800,51 @@ apiRouter.post('/webhooks/gobiz', async (req, res) => {
 apiRouter.patch('/bookings/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
     const bookingId = Number(req.params.id);
-    const updates: Record<string, string> = {};
-    if (typeof req.body?.status === 'string') updates.status = req.body.status;
+    if (!Number.isFinite(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ error: 'Invalid booking id' });
+    }
+    const updates: Record<string, any> = {};
+    const allowedStatuses = [
+      'pending_payment',
+      'paid',
+      'confirmed',
+      'in_progress',
+      'completed',
+      'cancelled',
+    ];
+    if (typeof req.body?.status === 'string' && allowedStatuses.includes(req.body.status)) {
+      updates.status = req.body.status;
+    }
     if (typeof req.body?.deliveryDriveUrl === 'string') {
       updates.deliveryDriveUrl = req.body.deliveryDriveUrl;
     }
     if (typeof req.body?.googleCalendarEventId === 'string') {
       updates.googleCalendarEventId = req.body.googleCalendarEventId;
+    }
+    if (
+      typeof req.body?.sessionDate === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(req.body.sessionDate.trim())
+    ) {
+      updates.sessionDate = req.body.sessionDate.trim();
+    }
+    if (
+      typeof req.body?.startTime === 'string' &&
+      /^\d{2}:\d{2}$/.test(req.body.startTime.trim())
+    ) {
+      updates.startTime = req.body.startTime.trim();
+    }
+    if (
+      typeof req.body?.endTime === 'string' &&
+      /^\d{2}:\d{2}$/.test(req.body.endTime.trim())
+    ) {
+      updates.endTime = req.body.endTime.trim();
+    }
+    if (req.body?.merchantId !== undefined) {
+      const mId = Number(req.body.merchantId);
+      if (Number.isFinite(mId) && mId > 0) updates.merchantId = mId;
+    }
+    if (typeof req.body?.notes === 'string') {
+      updates.notes = req.body.notes.slice(0, 1000);
     }
 
     const updated = await updateBookingStatusAndDelivery(bookingId, updates);
@@ -2468,3 +2528,529 @@ apiRouter.post('/invoices/:bookingId/send', requireAuth, async (req: AuthRequest
     });
   }
 });
+
+// ==================== DYNAMIC QRIS (AUTO / CUSTOM WHMCS) ====================
+
+apiRouter.post('/payments/:id/regenerate-qris', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    const paymentId = Number(req.params.id);
+    const amountMode = String(req.body?.amountMode || 'auto') === 'custom' ? 'custom' : 'auto';
+    const customAmountIdr = Number(req.body?.customAmountIdr || 0);
+    const bookingCodeQuery = String(req.body?.bookingCode || '').trim();
+
+    const record = await getPaymentAndBookingById(paymentId);
+    if (!record || !record.payment) {
+      return res.status(404).json({ error: 'Payment record not found.' });
+    }
+    if (!req.user && record.booking && bookingCodeQuery !== record.booking.bookingCode) {
+      return res.status(401).json({
+        error: 'Provide matching bookingCode or sign in to regenerate dynamic QRIS.',
+      });
+    }
+    if (record.payment.status === 'paid') {
+      return res.status(400).json({ error: 'Payment is already settled (PAID).' });
+    }
+
+    const data = await getBootstrapData();
+    const booking = record.booking || data.bookings.find((b) => b.id === record.payment.bookingId);
+    const pkg = booking ? data.packages.find((p) => p.id === booking.packageId) : undefined;
+    const baseServiceIdr = pkg?.priceIdr || booking?.totalAmountIdr || record.payment.amount || 100000;
+
+    const targetAmountIdr =
+      amountMode === 'custom'
+        ? Math.max(1000, Math.round(customAmountIdr))
+        : Math.max(1000, Math.round(baseServiceIdr));
+
+    const updatedPayment = await updatePendingPaymentQris({
+      paymentId,
+      amountIdr: targetAmountIdr,
+      referenceCode: booking?.bookingCode || record.payment.externalRef,
+    });
+    if (!updatedPayment) {
+      return res.status(404).json({ error: 'Unable to update pending QRIS payment.' });
+    }
+
+    const qrDataUrl = updatedPayment.qrisPayload
+      ? await QRCode.toDataURL(updatedPayment.qrisPayload, { width: 280, margin: 1 })
+      : '';
+
+    return res.json({
+      payment: updatedPayment,
+      qrDataUrl,
+      amountIdr: targetAmountIdr,
+      amountMode,
+      qrisPayload: updatedPayment.qrisPayload,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to regenerate dynamic QRIS',
+    });
+  }
+});
+
+apiRouter.post('/qris/generate-custom', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const data = await getBootstrapData();
+    const bookingId = req.body?.bookingId ? Number(req.body.bookingId) : undefined;
+    const amountMode = String(req.body?.amountMode || 'auto') === 'custom' ? 'custom' : 'auto';
+    const taxMode: InvoiceTaxMode =
+      String(req.body?.taxMode || 'inclusive') === 'exclusive' ? 'exclusive' : 'inclusive';
+    const sendWhatsapp = Boolean(req.body?.sendWhatsapp);
+    const updatePaymentRecord = req.body?.updatePaymentRecord !== false;
+
+    const booking = bookingId ? data.bookings.find((b) => b.id === bookingId) : undefined;
+    const merchantId = Number(req.body?.merchantId || booking?.merchantId || data.merchants[0]?.id || 1);
+    const merchant = data.merchants.find((m) => m.id === merchantId) || data.merchants[0];
+    if (!merchant) {
+      return res.status(404).json({ error: 'Merchant studio not found.' });
+    }
+
+    const pkg = booking ? data.packages.find((p) => p.id === booking.packageId) : undefined;
+    const rawAutoIdr = pkg?.priceIdr || booking?.totalAmountIdr || 1500000;
+    const rawCustomIdr = Number(req.body?.customAmountIdr || rawAutoIdr);
+    const baseIdr = amountMode === 'custom' ? Math.max(1000, Math.round(rawCustomIdr)) : rawAutoIdr;
+    const finalAmountIdr =
+      taxMode === 'exclusive' ? Math.round(baseIdr * 1.11) : Math.round(baseIdr);
+
+    const invoiceNumber = booking
+      ? buildSequentialInvoiceNumber(booking)
+      : `INV-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 8999))}`;
+    const referenceCode = String(req.body?.referenceCode || booking?.bookingCode || invoiceNumber);
+
+    let payment = booking ? data.payments.find((p) => p.bookingId === booking.id) : undefined;
+    let qrisPayload = generateDynamicQrisPayload({
+      merchantId: merchant.qrisMerchantId,
+      merchantName: merchant.qrisMerchantName,
+      merchantCity: merchant.city,
+      amountIdr: finalAmountIdr,
+      referenceCode,
+    });
+
+    if (payment && payment.status !== 'paid' && updatePaymentRecord) {
+      const updated = await updatePendingPaymentQris({
+        paymentId: payment.id,
+        amountIdr: finalAmountIdr,
+        referenceCode,
+      });
+      if (updated) {
+        payment = updated as any;
+        qrisPayload = updated.qrisPayload;
+      }
+    }
+
+    const qrDataUrl = await QRCode.toDataURL(qrisPayload, { width: 300, margin: 1 });
+
+    let whatsappDispatch: any = null;
+    if (sendWhatsapp && booking?.customerWhatsapp) {
+      const msg =
+        `Tagihan Dynamic QRIS ${invoiceNumber} (${booking.bookingCode}) — ${merchant.studioName}\n` +
+        `Nominal: Rp ${finalAmountIdr.toLocaleString('id-ID')} (${
+          amountMode === 'custom' ? 'Custom/DP' : 'Auto Harga Jasa'
+        }, PPN ${taxMode})\n` +
+        `Silakan pindai QRIS atau cek invoice Anda untuk menyelesaikan transaksi.`;
+      whatsappDispatch = await dispatchWhatsappMessage({
+        bookingId: booking.id,
+        merchantId: merchant.id,
+        recipient: booking.customerWhatsapp,
+        message: msg,
+        templateKey: `dynamic_qris_${invoiceNumber}`,
+      });
+    }
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'DYNAMIC_QRIS_GENERATED',
+      resourceType: 'qris_invoice',
+      resourceId: referenceCode,
+      metadata: {
+        invoiceNumber,
+        merchantId: merchant.id,
+        amountMode,
+        taxMode,
+        finalAmountIdr,
+        updatedPayment: Boolean(payment && payment.status !== 'paid' && updatePaymentRecord),
+      },
+      ipAddress: req.ip,
+    });
+
+    return res.json({
+      invoiceNumber,
+      referenceCode,
+      merchantId: merchant.id,
+      merchantName: merchant.studioName,
+      amountMode,
+      taxMode,
+      amountIdr: finalAmountIdr,
+      qrisPayload,
+      qrDataUrl,
+      paymentId: payment?.id || null,
+      whatsappDispatch,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to generate custom dynamic QRIS',
+    });
+  }
+});
+
+// ==================== PAYMENT REMINDERS BACKGROUND WORKER ====================
+
+apiRouter.get('/workers/payment-reminders', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const data = await getBootstrapData();
+    const settings = await getPlatformSettingsRecord();
+    const schedule = parsePaymentReminderSchedule(settings.paymentConfigJson, data.merchants);
+    const pendingCount = data.bookings.filter((b) => b.status === 'pending_payment').length;
+    res.json({ schedule, pendingCount });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to read payment reminder worker status',
+    });
+  }
+});
+
+apiRouter.post('/workers/payment-reminders/run', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const merchantId = req.body?.merchantId ? Number(req.body.merchantId) : undefined;
+    const forcePending = Boolean(req.body?.forcePending);
+    const result = await runPaymentRemindersSweep({
+      trigger: 'manual',
+      actorEmail: req.user?.email || req.user?.uid || 'admin',
+      merchantId,
+      forcePending,
+    });
+    res.json(result);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to run payment reminder worker sweep',
+    });
+  }
+});
+
+// ==================== MERCHANTS MANAGEMENT (BUSINESS OWNER / SUPER ADMIN) ====================
+
+apiRouter.post('/merchants', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const studioName = String(req.body?.studioName || '').trim();
+    const city = String(req.body?.city || '').trim();
+    if (!studioName || !city) {
+      return res.status(400).json({ error: 'studioName and city are required.' });
+    }
+    const rawSlug = String(req.body?.slug || studioName)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    const slug = rawSlug || `studio-${Date.now()}`;
+    const commissionRateBps = Math.max(
+      0,
+      Math.min(5000, Number(req.body?.commissionRateBps ?? 800))
+    );
+
+    const merchant = await createMerchantRecord({
+      ownerUid: req.user!.uid,
+      slug,
+      studioName,
+      tagline: String(req.body?.tagline || '').trim(),
+      bio: String(req.body?.bio || '').trim(),
+      city,
+      address: String(req.body?.address || '').trim(),
+      latitude: req.body?.latitude !== undefined ? Number(req.body.latitude) : undefined,
+      longitude: req.body?.longitude !== undefined ? Number(req.body.longitude) : undefined,
+      qrisMerchantId: String(req.body?.qrisMerchantId || '').trim() || undefined,
+      qrisMerchantName: String(req.body?.qrisMerchantName || '').trim() || undefined,
+      commissionRateBps,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'business_owner',
+      actorRole: 'admin',
+      action: 'MERCHANT_CREATED',
+      resourceType: 'merchant',
+      resourceId: String(merchant.id),
+      metadata: { studioName: merchant.studioName, slug: merchant.slug, city: merchant.city },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ merchant });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to create merchant branch',
+    });
+  }
+});
+
+// ==================== SUPER-ADMIN MERCHANT BILLING PORTAL (B2B & B2C) ====================
+
+apiRouter.get('/billing/merchants', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const month = String(req.query.month || new Date().toISOString().slice(0, 7));
+    const data = await getBootstrapData();
+    const settings = await getPlatformSettingsRecord();
+    const billingConfig = parseMerchantBillingConfig(settings.paymentConfigJson, data.merchants);
+
+    const summaries = data.merchants.map((merchant) => {
+      const subscription = billingConfig.subscriptions[merchant.id];
+      const usage = computeMonthlyMerchantUsage({
+        merchant,
+        subscription,
+        month,
+        bookings: data.bookings,
+        payments: data.payments,
+        serviceMode: billingConfig.serviceMode,
+      });
+      return {
+        merchant,
+        subscription,
+        usage,
+      };
+    });
+
+    res.json({
+      month,
+      serviceMode: billingConfig.serviceMode,
+      autoGenerateDayOfMonth: billingConfig.autoGenerateDayOfMonth,
+      presets: PLAN_TIER_PRESETS,
+      summaries,
+      invoices: billingConfig.invoices,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to load merchant billing dashboard',
+    });
+  }
+});
+
+apiRouter.patch('/billing/mode', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const data = await getBootstrapData();
+    const settings = await getPlatformSettingsRecord();
+    const cfg = parseMerchantBillingConfig(settings.paymentConfigJson, data.merchants);
+
+    const nextMode = String(req.body?.serviceMode || cfg.serviceMode);
+    if (nextMode === 'b2b' || nextMode === 'b2c' || nextMode === 'hybrid') {
+      cfg.serviceMode = nextMode;
+    }
+    if (req.body?.autoGenerateDayOfMonth !== undefined) {
+      cfg.autoGenerateDayOfMonth = Math.max(
+        1,
+        Math.min(28, Number(req.body.autoGenerateDayOfMonth || 1))
+      );
+    }
+
+    await saveMerchantBillingConfig(cfg, req.user?.email || req.user?.uid || 'super_admin');
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'super_admin',
+      actorRole: 'super_admin',
+      action: 'BILLING_SERVICE_MODE_UPDATED',
+      resourceType: 'merchant_billing',
+      resourceId: cfg.serviceMode,
+      metadata: { serviceMode: cfg.serviceMode, autoGenerateDayOfMonth: cfg.autoGenerateDayOfMonth },
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      serviceMode: cfg.serviceMode,
+      autoGenerateDayOfMonth: cfg.autoGenerateDayOfMonth,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to update billing mode',
+    });
+  }
+});
+
+apiRouter.patch('/billing/merchants/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const merchantId = Number(req.params.id);
+    const data = await getBootstrapData();
+    const settings = await getPlatformSettingsRecord();
+    const cfg = parseMerchantBillingConfig(settings.paymentConfigJson, data.merchants);
+    const current = cfg.subscriptions[merchantId];
+    if (!current) {
+      return res.status(404).json({ error: 'Merchant subscription not found.' });
+    }
+
+    const planTier: 'starter' | 'pro' | 'enterprise' =
+      req.body?.planTier === 'starter' || req.body?.planTier === 'enterprise'
+        ? req.body.planTier
+        : req.body?.planTier === 'pro'
+        ? 'pro'
+        : current.planTier;
+    const billingModel =
+      req.body?.billingModel === 'flat_quota' ||
+      req.body?.billingModel === 'commission_only' ||
+      req.body?.billingModel === 'tier_plus_volume'
+        ? req.body.billingModel
+        : current.billingModel;
+
+    cfg.subscriptions[merchantId] = {
+      ...current,
+      planTier,
+      billingModel,
+      baseMonthlyFeeIdr:
+        req.body?.baseMonthlyFeeIdr !== undefined
+          ? Math.max(0, Number(req.body.baseMonthlyFeeIdr))
+          : current.baseMonthlyFeeIdr,
+      includedQuotaBookings:
+        req.body?.includedQuotaBookings !== undefined
+          ? Math.max(0, Number(req.body.includedQuotaBookings))
+          : current.includedQuotaBookings,
+      perBookingFeeIdr:
+        req.body?.perBookingFeeIdr !== undefined
+          ? Math.max(0, Number(req.body.perBookingFeeIdr))
+          : current.perBookingFeeIdr,
+      overageFeePerBookingIdr:
+        req.body?.overageFeePerBookingIdr !== undefined
+          ? Math.max(0, Number(req.body.overageFeePerBookingIdr))
+          : current.overageFeePerBookingIdr,
+      commissionBps:
+        req.body?.commissionBps !== undefined
+          ? Math.max(0, Math.min(5000, Number(req.body.commissionBps)))
+          : current.commissionBps,
+      status:
+        req.body?.status === 'past_due' || req.body?.status === 'paused'
+          ? req.body.status
+          : req.body?.status === 'active'
+          ? 'active'
+          : current.status,
+    };
+
+    await saveMerchantBillingConfig(cfg, req.user?.email || req.user?.uid || 'super_admin');
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'super_admin',
+      actorRole: 'super_admin',
+      action: 'MERCHANT_PLAN_UPDATED',
+      resourceType: 'merchant_billing',
+      resourceId: String(merchantId),
+      metadata: { ...cfg.subscriptions[merchantId] },
+      ipAddress: req.ip,
+    });
+
+    res.json({ subscription: cfg.subscriptions[merchantId] });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to update merchant subscription plan',
+    });
+  }
+});
+
+apiRouter.post('/billing/invoices/generate', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const month = String(req.body?.month || new Date().toISOString().slice(0, 7));
+    const merchantId = req.body?.merchantId ? Number(req.body.merchantId) : undefined;
+    const notifyWhatsapp = Boolean(req.body?.notifyWhatsapp);
+
+    const result = await generateUsageInvoicesForMonth({
+      month,
+      merchantId,
+      actorUid: req.user!.uid,
+      actorEmail: req.user?.email || req.user?.uid || 'super_admin',
+      notifyWhatsapp,
+    });
+
+    res.json(result);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to generate merchant billing invoices',
+    });
+  }
+});
+
+apiRouter.post('/billing/invoices/:id/pay', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const invoiceId = String(req.params.id || '');
+    const data = await getBootstrapData();
+    const settings = await getPlatformSettingsRecord();
+    const cfg = parseMerchantBillingConfig(settings.paymentConfigJson, data.merchants);
+
+    const inv = cfg.invoices.find((i) => i.id === invoiceId);
+    if (!inv) {
+      return res.status(404).json({ error: 'SaaS billing invoice not found.' });
+    }
+    inv.status = 'paid';
+    inv.paidAt = new Date().toISOString();
+    if (cfg.subscriptions[inv.merchantId]?.status === 'past_due') {
+      cfg.subscriptions[inv.merchantId].status = 'active';
+    }
+
+    await saveMerchantBillingConfig(cfg, req.user?.email || req.user?.uid || 'super_admin');
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'super_admin',
+      actorRole: 'super_admin',
+      action: 'MERCHANT_USAGE_INVOICE_PAID',
+      resourceType: 'merchant_billing',
+      resourceId: invoiceId,
+      metadata: { merchantId: inv.merchantId, totalDueIdr: inv.totalDueIdr },
+      ipAddress: req.ip,
+    });
+
+    res.json({ invoice: inv });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to settle merchant invoice',
+    });
+  }
+});
+
+// ==================== BULK ACCOUNTING MIGRATION ZIP ====================
+
+apiRouter.get('/accounting/export-bulk', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const data = await getBootstrapData();
+    const month = String(req.query.month || 'all');
+    const merchantIdRaw = String(req.query.merchantId || 'all');
+    const merchantId = merchantIdRaw === 'all' ? 'all' : Number(merchantIdRaw);
+    const status = String(req.query.status || 'all') as 'all' | 'paid' | 'unpaid';
+    const taxMode: InvoiceTaxMode =
+      String(req.query.taxMode || 'inclusive') === 'exclusive' ? 'exclusive' : 'inclusive';
+    const layout = String(req.query.layout || 'flat') === 'per_merchant' ? 'per_merchant' : 'flat';
+
+    const { buffer, filename, manifest } = await generateBulkAccountingZip({
+      bookings: data.bookings,
+      payments: data.payments,
+      merchants: data.merchants,
+      packages: data.packages,
+      month,
+      merchantId,
+      status,
+      taxMode,
+      layout,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'ACCOUNTING_BULK_MIGRATION_EXPORT',
+      resourceType: 'accounting_zip',
+      resourceId: filename,
+      metadata: manifest.counts,
+      ipAddress: req.ip,
+    });
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(buffer);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to generate bulk accounting migration ZIP',
+    });
+  }
+});
+
+

@@ -860,6 +860,7 @@ export async function createBookingWithPayment(input: {
   currency: 'IDR' | 'USD';
   gateway: 'qris_gopay' | 'midtrans' | 'xendit' | 'stripe';
   notes: string;
+  customAmountIdr?: number;
 }) {
   const bookingCode = `LNS-2026-${Math.floor(1000 + Math.random() * 9000)}`;
 
@@ -877,6 +878,11 @@ export async function createBookingWithPayment(input: {
         .limit(1);
 
       if (!merchant || !pkg) throw new Error('Merchant or package not found');
+
+      const effectiveIdrAmount =
+        input.customAmountIdr && Number.isFinite(input.customAmountIdr) && input.customAmountIdr >= 1000
+          ? Math.round(input.customAmountIdr)
+          : pkg.priceIdr;
 
       const [booking] = await db
         .insert(bookings)
@@ -908,7 +914,7 @@ export async function createBookingWithPayment(input: {
               merchantId: merchant.qrisMerchantId,
               merchantName: merchant.qrisMerchantName,
               merchantCity: merchant.city,
-              amountIdr: pkg.priceIdr,
+              amountIdr: effectiveIdrAmount,
               referenceCode: bookingCode,
             })
           : '';
@@ -919,7 +925,7 @@ export async function createBookingWithPayment(input: {
           bookingId: booking.id,
           merchantId: input.merchantId,
           gateway: input.gateway,
-          amount: input.currency === 'USD' ? pkg.priceUsd : pkg.priceIdr,
+          amount: input.currency === 'USD' ? pkg.priceUsd : effectiveIdrAmount,
           currency: input.currency,
           qrisPayload,
           status: 'pending',
@@ -948,6 +954,11 @@ export async function createBookingWithPayment(input: {
       const merchant = store.merchants.find((m) => m.id === input.merchantId);
       const pkg = store.packages.find((p) => p.id === input.packageId);
       if (!merchant || !pkg) throw new Error('Merchant or package not found');
+
+      const effectiveIdrAmount =
+        input.customAmountIdr && Number.isFinite(input.customAmountIdr) && input.customAmountIdr >= 1000
+          ? Math.round(input.customAmountIdr)
+          : pkg.priceIdr;
 
       const newBooking = {
         id: store.bookings.length ? Math.max(...store.bookings.map((b) => b.id)) + 1 : 1,
@@ -980,7 +991,7 @@ export async function createBookingWithPayment(input: {
               merchantId: merchant.qrisMerchantId,
               merchantName: merchant.qrisMerchantName,
               merchantCity: merchant.city,
-              amountIdr: pkg.priceIdr,
+              amountIdr: effectiveIdrAmount,
               referenceCode: bookingCode,
             })
           : '';
@@ -990,7 +1001,7 @@ export async function createBookingWithPayment(input: {
         bookingId: newBooking.id,
         merchantId: input.merchantId,
         gateway: input.gateway,
-        amount: input.currency === 'USD' ? pkg.priceUsd : pkg.priceIdr,
+        amount: input.currency === 'USD' ? pkg.priceUsd : effectiveIdrAmount,
         currency: input.currency,
         qrisPayload,
         status: 'pending',
@@ -1000,6 +1011,90 @@ export async function createBookingWithPayment(input: {
       store.payments.unshift(newPayment);
       saveFallbackStore(store);
       return { booking: newBooking, payment: newPayment };
+    }
+  );
+}
+
+export async function updatePendingPaymentQris(input: {
+  paymentId: number;
+  amountIdr: number;
+  referenceCode?: string;
+}) {
+  const safeAmountIdr = Math.max(1000, Math.round(input.amountIdr));
+  return withPgOrFallback(
+    async () => {
+      const [existing] = await db
+        .select()
+        .from(payments)
+        .where(eq(payments.id, input.paymentId))
+        .limit(1);
+      if (!existing) return null;
+      const [booking] = await db
+        .select()
+        .from(bookings)
+        .where(eq(bookings.id, existing.bookingId))
+        .limit(1);
+      const [merchant] = await db
+        .select()
+        .from(merchants)
+        .where(eq(merchants.id, existing.merchantId))
+        .limit(1);
+      if (!merchant) return null;
+
+      const ref = input.referenceCode || booking?.bookingCode || existing.externalRef;
+      const qrisPayload = generateDynamicQrisPayload({
+        merchantId: merchant.qrisMerchantId,
+        merchantName: merchant.qrisMerchantName,
+        merchantCity: merchant.city,
+        amountIdr: safeAmountIdr,
+        referenceCode: ref,
+      });
+
+      const [updated] = await db
+        .update(payments)
+        .set({
+          amount: safeAmountIdr,
+          currency: 'IDR',
+          qrisPayload,
+          gateway: existing.gateway === 'stripe' ? 'qris_gopay' : existing.gateway,
+        })
+        .where(eq(payments.id, input.paymentId))
+        .returning();
+
+      return {
+        id: updated.id,
+        bookingId: updated.bookingId,
+        merchantId: updated.merchantId,
+        gateway: updated.gateway,
+        amount: updated.amount,
+        currency: updated.currency,
+        qrisPayload: updated.qrisPayload,
+        status: updated.status,
+        externalRef: updated.externalRef,
+        paidAt: toIsoNullable(updated.paidAt) ?? '',
+      };
+    },
+    (store) => {
+      const payment = store.payments.find((p) => p.id === input.paymentId);
+      if (!payment) return null;
+      const booking = store.bookings.find((b) => b.id === payment.bookingId);
+      const merchant = store.merchants.find((m) => m.id === payment.merchantId);
+      if (!merchant) return null;
+
+      const ref = input.referenceCode || booking?.bookingCode || payment.externalRef;
+      const qrisPayload = generateDynamicQrisPayload({
+        merchantId: merchant.qrisMerchantId,
+        merchantName: merchant.qrisMerchantName,
+        merchantCity: merchant.city,
+        amountIdr: safeAmountIdr,
+        referenceCode: ref,
+      });
+      payment.amount = safeAmountIdr;
+      payment.currency = 'IDR';
+      payment.qrisPayload = qrisPayload;
+      if (payment.gateway === 'stripe') payment.gateway = 'qris_gopay';
+      saveFallbackStore(store);
+      return payment;
     }
   );
 }
@@ -1251,7 +1346,16 @@ export async function confirmPaymentAndNotify(
 
 export async function updateBookingStatusAndDelivery(
   bookingId: number,
-  updates: { status?: string; deliveryDriveUrl?: string; googleCalendarEventId?: string }
+  updates: {
+    status?: string;
+    deliveryDriveUrl?: string;
+    googleCalendarEventId?: string;
+    sessionDate?: string;
+    startTime?: string;
+    endTime?: string;
+    merchantId?: number;
+    notes?: string;
+  }
 ) {
   return withPgOrFallback(
     async () => {
@@ -1268,6 +1372,77 @@ export async function updateBookingStatusAndDelivery(
       Object.assign(booking, updates);
       saveFallbackStore(store);
       return booking;
+    }
+  );
+}
+
+export async function createMerchantRecord(input: {
+  ownerUid: string;
+  slug: string;
+  studioName: string;
+  tagline?: string;
+  bio?: string;
+  city: string;
+  address?: string;
+  latitude?: number;
+  longitude?: number;
+  qrisMerchantId?: string;
+  qrisMerchantName?: string;
+  commissionRateBps?: number;
+}) {
+  return withPgOrFallback(
+    async () => {
+      const [inserted] = await db
+        .insert(merchants)
+        .values({
+          ownerUid: input.ownerUid,
+          slug: input.slug,
+          studioName: input.studioName,
+          tagline: input.tagline || `${input.studioName} — ${input.city}`,
+          bio: input.bio || 'Editorial & Commercial Photography Studio Branch.',
+          city: input.city,
+          address: input.address || `${input.city}, Indonesia`,
+          latitude: input.latitude ?? -6.2088,
+          longitude: input.longitude ?? 106.8456,
+          avatarUrl: '',
+          coverUrl: '',
+          qrisMerchantId: input.qrisMerchantId || 'ID1020030040500',
+          qrisMerchantName: (input.qrisMerchantName || input.studioName).toUpperCase().slice(0, 24),
+          ratingAvg: 5.0,
+          reviewCount: 0,
+          commissionRateBps: input.commissionRateBps ?? 800,
+          isActive: true,
+        })
+        .returning();
+      const { createdAt: _c, ...rest } = inserted;
+      return rest;
+    },
+    (store) => {
+      const duplicateSlug = store.merchants.some((m) => m.slug === input.slug);
+      const safeSlug = duplicateSlug ? `${input.slug}-${Date.now().toString().slice(-4)}` : input.slug;
+      const newMerchant = {
+        id: store.merchants.length ? Math.max(...store.merchants.map((m) => m.id)) + 1 : 1,
+        ownerUid: input.ownerUid,
+        slug: safeSlug,
+        studioName: input.studioName,
+        tagline: input.tagline || `${input.studioName} — ${input.city}`,
+        bio: input.bio || 'Editorial & Commercial Photography Studio Branch.',
+        city: input.city,
+        address: input.address || `${input.city}, Indonesia`,
+        latitude: input.latitude ?? -6.2088,
+        longitude: input.longitude ?? 106.8456,
+        avatarUrl: '',
+        coverUrl: '',
+        qrisMerchantId: input.qrisMerchantId || 'ID1020030040500',
+        qrisMerchantName: (input.qrisMerchantName || input.studioName).toUpperCase().slice(0, 24),
+        ratingAvg: 5.0,
+        reviewCount: 0,
+        commissionRateBps: input.commissionRateBps ?? 800,
+        isActive: true,
+      };
+      store.merchants.push(newMerchant);
+      saveFallbackStore(store);
+      return newMerchant;
     }
   );
 }

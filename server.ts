@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { apiRouter } from './src/server/api.ts';
 import { getBootstrapData } from './src/db/repository.ts';
 import { startQrisAutoPoller } from './src/server/qris-verifier.ts';
+import { startPaymentReminderWorker } from './src/server/payment-reminders.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -163,6 +164,7 @@ if (isDirectRun) {
     app.listen(port, '0.0.0.0', () => {
       console.log(`LensaStudio server listening on http://0.0.0.0:${port}`);
       startQrisAutoPoller();
+      startPaymentReminderWorker();
     });
   });
 }

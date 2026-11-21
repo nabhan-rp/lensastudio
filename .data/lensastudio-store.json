@@ -263,6 +263,29 @@
   ],
   "bookings": [
     {
+      "id": 5,
+      "bookingCode": "LNS-2026-3751",
+      "merchantId": 1,
+      "customerUid": "guest-1795167234162",
+      "customerName": "Verify QA",
+      "customerEmail": "verify@example.com",
+      "customerWhatsapp": "+6281234567890",
+      "packageId": 1,
+      "sessionDate": "2027-01-15",
+      "startTime": "16:00",
+      "endTime": "18:00",
+      "venueName": "Verification Studio",
+      "venueLat": -6.2088,
+      "venueLng": 106.8456,
+      "status": "pending_payment",
+      "totalAmountIdr": 14500000,
+      "totalAmountUsd": 920,
+      "currency": "IDR",
+      "googleCalendarEventId": "",
+      "deliveryDriveUrl": "",
+      "notes": ""
+    },
+    {
       "id": 4,
       "bookingCode": "LNS-2026-3588",
       "merchantId": 1,
@@ -356,6 +379,18 @@
     }
   ],
   "payments": [
+    {
+      "id": 5,
+      "bookingId": 5,
+      "merchantId": 1,
+      "gateway": "qris_gopay",
+      "amount": 1250000,
+      "currency": "IDR",
+      "qrisPayload": "00020101021226680015ID.CO.GOPAY.WWW011993600914300300405010215ID10200300405010303UMI51440014ID.CO.QRIS.WWW0215ID10200300405010303UMI520472215303360540712500005802ID5917ATELIER NUSANTARA6013DENPASAR BALI61051011062170113LNS-2026-37516304B819",
+      "status": "pending",
+      "externalRef": "QRIS_GOPAY-LNS-2026-3751",
+      "paidAt": ""
+    },
     {
       "id": 4,
       "bookingId": 4,
@@ -486,6 +521,18 @@
     "updatedBy": "webhook:baileys_selfhost"
   },
   "auditLogs": [
+    {
+      "id": 6,
+      "actorUid": "guest",
+      "actorEmail": "verify@example.com",
+      "actorRole": "customer",
+      "action": "BOOKING_CREATED",
+      "resourceType": "booking",
+      "resourceId": "LNS-2026-3751",
+      "metadataJson": "{\"gateway\":\"qris_gopay\",\"merchantId\":1}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-20T09:33:54.204Z"
+    },
     {
       "id": 5,
       "actorUid": "whatsapp-bridge",

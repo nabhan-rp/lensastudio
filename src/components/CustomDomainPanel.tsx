@@ -167,7 +167,23 @@ export const CustomDomainPanel: React.FC<CustomDomainPanelProps> = ({
   const parseSnapshot = (raw: string): DomainDiagnosticsSnapshot | null => {
     try {
       const parsed = JSON.parse(raw || '{}');
-      return parsed && Array.isArray(parsed.propagation) ? parsed : null;
+      if (!parsed || typeof parsed !== 'object') return null;
+      return {
+        aRecords: Array.isArray(parsed.aRecords) ? parsed.aRecords : [],
+        aaaaRecords: Array.isArray(parsed.aaaaRecords) ? parsed.aaaaRecords : [],
+        cnameRecords: Array.isArray(parsed.cnameRecords) ? parsed.cnameRecords : [],
+        txtRecords: Array.isArray(parsed.txtRecords) ? parsed.txtRecords : [],
+        cnameMatched: Boolean(parsed.cnameMatched),
+        txtMatched: Boolean(parsed.txtMatched),
+        aMatched: Boolean(parsed.aMatched),
+        tlsProtocol: parsed.tlsProtocol,
+        tlsAuthorized: Boolean(parsed.tlsAuthorized),
+        tlsIssuer: parsed.tlsIssuer,
+        tlsSubjectCN: parsed.tlsSubjectCN,
+        tlsValidTo: parsed.tlsValidTo,
+        tlsDaysRemaining: parsed.tlsDaysRemaining,
+        propagation: Array.isArray(parsed.propagation) ? parsed.propagation : [],
+      };
     } catch {
       return null;
     }
@@ -385,13 +401,13 @@ export const CustomDomainPanel: React.FC<CustomDomainPanelProps> = ({
                     <div>
                       <div className="text-[11px] text-[var(--text-muted)]">CNAME Records</div>
                       <div className="mt-1 font-medium text-[var(--text-primary)]">
-                        {snapshot.cnameRecords.length ? snapshot.cnameRecords.join(', ') : 'None found'}
+                        {(snapshot.cnameRecords || []).length ? (snapshot.cnameRecords || []).join(', ') : 'None found'}
                       </div>
                     </div>
                     <div>
                       <div className="text-[11px] text-[var(--text-muted)]">A / AAAA Records</div>
                       <div className="mt-1 font-medium text-[var(--text-primary)]">
-                        {[...snapshot.aRecords, ...snapshot.aaaaRecords].join(', ') || 'None found'}
+                        {[...(snapshot.aRecords || []), ...(snapshot.aaaaRecords || [])].join(', ') || 'None found'}
                       </div>
                     </div>
                     <div>
@@ -423,7 +439,7 @@ export const CustomDomainPanel: React.FC<CustomDomainPanelProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-hairline)]">
-                        {snapshot.propagation.map((res) => (
+                        {(snapshot.propagation || []).map((res) => (
                           <tr key={res.resolverIp}>
                             <td className="px-4 py-2.5 font-sans font-medium">{res.resolverName}</td>
                             <td className="px-4 py-2.5">{res.resolverIp}</td>
@@ -438,7 +454,7 @@ export const CustomDomainPanel: React.FC<CustomDomainPanelProps> = ({
                               </span>
                             </td>
                             <td className="px-4 py-2.5 text-[var(--text-muted)]">
-                              {res.answers.length ? res.answers.join(', ') : res.error || '—'}
+                              {Array.isArray(res.answers) && res.answers.length ? res.answers.join(', ') : res.error || '—'}
                             </td>
                             <td className="px-4 py-2.5 text-right">{res.latencyMs} ms</td>
                           </tr>
