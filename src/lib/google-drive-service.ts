@@ -1,4 +1,4 @@
-import { getBootstrapData, updatePlatformSettings } from '../db/repository.ts';
+import { getBootstrapData, getRawStorageConfigJson, updatePlatformSettings } from '../db/repository.ts';
 import type {
   DriveFileRecord,
   GoogleDriveBackupConfig,
@@ -281,8 +281,16 @@ export async function runDriveBackupSnapshot(accessToken: string, actorEmail: st
     }
   );
 
+  const rawJsonStr = await getRawStorageConfigJson();
+  let rawObj: Record<string, any> = {};
+  try {
+    rawObj = rawJsonStr ? JSON.parse(rawJsonStr) : {};
+  } catch {
+    rawObj = {};
+  }
   const nowIso = new Date().toISOString();
-  const nextStorage: StorageConfig = {
+  const nextStorage = {
+    ...rawObj,
     ...storageConfig,
     googleDriveBackup: {
       ...backupCfg,
@@ -431,8 +439,16 @@ export async function uploadFileToDriveCdn(
     ? await setPublicAnyonePermission(accessToken, uploaded.id)
     : false;
 
+  const rawJsonStr = await getRawStorageConfigJson();
+  let rawObj: Record<string, any> = {};
+  try {
+    rawObj = rawJsonStr ? JSON.parse(rawJsonStr) : {};
+  } catch {
+    rawObj = {};
+  }
   const nowIso = new Date().toISOString();
-  const nextStorage: StorageConfig = {
+  const nextStorage = {
+    ...rawObj,
     ...storageConfig,
     googleDriveCdn: {
       ...cdnCfg,

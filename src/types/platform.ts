@@ -346,7 +346,61 @@ export interface PlatformSettings {
   kycConfigJson?: string;
   blogConfigJson?: string;
   paymentConfigJson?: string;
+  aiConfigJson?: string;
+  analyticsConfigJson?: string;
+  apiKeysJson?: string;
+  templateVisibilityMode?: TemplateVisibilityMode;
   updatedBy: string;
+}
+
+export type TemplateVisibilityMode = 'auto' | 'always_show' | 'always_hide';
+
+export interface AiFeatureConfig {
+  globalAiEnabled: boolean;
+  conciergeEnabled: boolean;
+  moodboardEnabled: boolean;
+  gemmaFaqBotEnabled: boolean;
+  venueAiEnabled: boolean;
+  tenantOverrides?: Record<string, boolean>;
+}
+
+export interface AnalyticsIntegrationConfig {
+  enabled: boolean;
+  ga4MeasurementId: string;
+  gtmContainerId: string;
+  metaPixelId: string;
+  plausibleDomain: string;
+  plausibleScriptUrl: string;
+  umamiWebsiteId: string;
+  umamiScriptUrl: string;
+}
+
+export interface PublicApiKeyRecord {
+  id: string;
+  label: string;
+  prefix: string;
+  keyHash: string;
+  scopes: string[];
+  createdBy: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+  revoked: boolean;
+}
+
+export type CdnVaultAuthMode =
+  | 'none'
+  | 'service_account'
+  | 'oauth_refresh_token'
+  | 'isolated_oauth_token';
+
+export interface CdnVaultPublicStatus {
+  linked: boolean;
+  authMode: CdnVaultAuthMode;
+  linkedCdnEmail: string;
+  linkedAt: string;
+  isPersistent: boolean;
+  tokenExpiresAt?: string;
+  projectOrClientLabel?: string;
 }
 
 export interface AuditLog {
@@ -381,6 +435,8 @@ export interface GoogleDriveCdnConfig {
   autoShareEveryone: boolean;
   publicDomainPrefix: string;
   lastUploadAt: string;
+  cdnAuthMeta?: CdnVaultPublicStatus;
+  encryptedCdnVault?: string;
 }
 
 export interface StorageConfig {
@@ -508,6 +564,7 @@ export interface BlogPost {
 export interface BlogComment {
   id: number;
   postId: number;
+  parentId?: number | null;
   authorUid: string;
   authorName: string;
   authorEmail: string;
@@ -516,6 +573,62 @@ export interface BlogComment {
   status: 'approved' | 'pending' | 'rejected';
   moderatedBy: string;
   createdAt: string;
+}
+
+export type BlogReactionType = 'like' | 'helpful' | 'clap';
+
+export interface BlogReactionRecord {
+  id: number;
+  postId: number;
+  actorUid: string;
+  reactionType: BlogReactionType;
+  createdAt: string;
+}
+
+export interface BlogRatingRecord {
+  id: number;
+  postId: number;
+  actorUid: string;
+  actorName: string;
+  rating: number;
+  createdAt: string;
+}
+
+export type SupportTicketStatus = 'open' | 'in_progress' | 'resolved' | 'closed';
+export type SupportTicketCategory =
+  | 'booking'
+  | 'payment_qris'
+  | 'domain_ssl'
+  | 'cdn_drive'
+  | 'technical'
+  | 'general';
+export type SupportTicketPriority = 'low' | 'normal' | 'high' | 'urgent';
+
+export interface SupportTicketMessage {
+  id: number;
+  ticketId: number;
+  senderUid: string;
+  senderName: string;
+  senderRole: string;
+  message: string;
+  createdAt: string;
+}
+
+export interface SupportTicket {
+  id: number;
+  ticketCode: string;
+  merchantId?: number | null;
+  bookingCode?: string;
+  requesterUid: string;
+  requesterName: string;
+  requesterEmail: string;
+  subject: string;
+  category: SupportTicketCategory;
+  priority: SupportTicketPriority;
+  status: SupportTicketStatus;
+  messages: SupportTicketMessage[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface KycSubmission {
@@ -557,6 +670,12 @@ export interface ResolvedTenantContext {
   studioName?: string;
 }
 
+export interface TemplateAutoHideSummary {
+  mode: TemplateVisibilityMode;
+  hiddenCollections: string[];
+  realCounts: Record<string, number>;
+}
+
 export interface BootstrapPayload {
   merchants: Merchant[];
   packages: PackageItem[];
@@ -572,6 +691,13 @@ export interface BootstrapPayload {
   domainErrorLogs?: DomainErrorLog[];
   blogPosts?: BlogPost[];
   blogComments?: BlogComment[];
+  blogReactions?: BlogReactionRecord[];
+  blogRatings?: BlogRatingRecord[];
+  supportTickets?: SupportTicket[];
   kycSubmissions?: KycSubmission[];
   resolvedTenant?: ResolvedTenantContext;
+  aiEffectiveConfig?: AiFeatureConfig;
+  cdnVaultStatus?: CdnVaultPublicStatus;
+  templateAutoHideSummary?: TemplateAutoHideSummary;
+  demoAuthAvailable?: boolean;
 }

@@ -1,10 +1,12 @@
 import React from 'react';
 import {
+  AiFeatureConfig,
   AppCurrency,
   AppEnvironmentMode,
   AppLanguage,
   AuditLog,
   Booking,
+  CdnVaultPublicStatus,
   DomainErrorLog,
   EnvironmentPolicy,
   InvoiceTaxMode,
@@ -15,6 +17,8 @@ import {
   Payment,
   PlatformSettings,
   Review,
+  SupportTicket,
+  TemplateAutoHideSummary,
   TenancyMode,
   TenantDomain,
   ThemeMode,
@@ -45,6 +49,9 @@ import { BusinessOwnerPanel } from './BusinessOwnerPanel.tsx';
 import { CreateMerchantModal } from './CreateMerchantModal.tsx';
 import { MerchantBillingPanel } from './MerchantBillingPanel.tsx';
 import { BulkAccountingMigrationCard } from './BulkAccountingMigrationCard.tsx';
+import { PlatformGovernanceAndApiPanel } from './PlatformGovernanceAndApiPanel.tsx';
+import { SupportTicketPage } from './SupportTicketPage.tsx';
+import { DeveloperDiagnosticsPanel } from './DeveloperDiagnosticsPanel.tsx';
 import {
   AlertTriangle,
   Archive,
@@ -114,6 +121,11 @@ interface DashboardWorkspaceProps {
   tenantDomains?: TenantDomain[];
   domainErrorLogs?: DomainErrorLog[];
   kycSubmissions?: KycSubmission[];
+  aiEffectiveConfig?: AiFeatureConfig;
+  cdnVaultStatus?: CdnVaultPublicStatus;
+  templateAutoHideSummary?: TemplateAutoHideSummary;
+  supportTickets?: SupportTicket[];
+  onNavigatePath?: (path: string) => void;
   onPreviewTenantDomain?: (domain: string) => void;
   onRefreshData: () => Promise<void>;
   onThemeUpdated: (mode: ThemeMode, xml: string, css: string) => void;
@@ -142,6 +154,17 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   tenantDomains = [],
   domainErrorLogs = [],
   kycSubmissions = [],
+  aiEffectiveConfig = {
+    globalAiEnabled: true,
+    conciergeEnabled: true,
+    moodboardEnabled: true,
+    gemmaFaqBotEnabled: true,
+    venueAiEnabled: true,
+  },
+  cdnVaultStatus,
+  templateAutoHideSummary,
+  supportTickets = [],
+  onNavigatePath,
   onPreviewTenantDomain,
   onRefreshData,
   onThemeUpdated,
@@ -161,6 +184,9 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   const [activeRoleTab, setActiveRoleTab] = React.useState<
     'customer' | 'photographer' | 'business_owner' | 'admin'
   >(resolveDefaultWorkspaceTab);
+  const [ownerSubTab, setOwnerSubTab] = React.useState<'operations' | 'governance' | 'tickets'>(
+    'operations'
+  );
   const [adminSubTab, setAdminSubTab] = React.useState<
     | 'overview'
     | 'billing'
@@ -170,8 +196,11 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
     | 'infra'
     | 'domains'
     | 'kyc_rbac'
+    | 'governance'
+    | 'tickets'
     | 'theme'
     | 'audit'
+    | 'dev'
   >('overview');
 
   const [selectedMerchantId, setSelectedMerchantId] = React.useState<number>(merchants[0]?.id || 1);
@@ -1128,6 +1157,8 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
             mode="photographer"
             language={language}
             storageConfigJson={platformSettings.storageConfigJson}
+            cdnVaultStatus={cdnVaultStatus}
+            ssoUserEmail={user?.email}
             selectedMerchant={merchants.find((m) => m.id === selectedMerchantId)}
             merchantBookings={photographerBookings}
             onRefreshData={onRefreshData}
@@ -1143,46 +1174,114 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
 
       {/* ==================== 3. BUSINESS OWNER / MULTI-BRANCH ADMIN CONSOLE ==================== */}
       {activeRoleTab === 'business_owner' && (
-        <div className="space-y-8">
-          <BusinessOwnerPanel
-            language={language}
-            currency={currency}
-            merchants={merchants}
-            packages={packages}
-            bookings={bookings}
-            payments={payments}
-            batchExportLoading={batchExportLoading}
-            onQuickBatchExport={handleBatchExportAccounting}
-            onOpenCreateMerchant={() => setCreateMerchantOpen(true)}
-            onManageBranchCrew={(mId) => {
-              setSelectedMerchantId(mId);
-              setActiveRoleTab('photographer');
-            }}
-            onPreviewInvoice={(b) => setPreviewInvoiceBooking(b)}
-            onDownloadInvoicePdf={handleDownloadInvoicePdf}
-            onOpenDynamicQris={(bId) => {
-              setDynamicQrisBookingId(bId ?? null);
-              setDynamicQrisOpen(true);
-            }}
-            onNotifyOk={notifyOk}
-            onNotifyErr={notifyErr}
-          />
+        <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-4 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  {
+                    id: 'operations',
+                    label:
+                      language === 'id'
+                        ? 'Operasional Cabang & Kalender'
+                        : 'Branch Operations & Calendar',
+                  },
+                  {
+                    id: 'governance',
+                    label:
+                      language === 'id'
+                        ? 'AI On/Off, Auto-Hide Template & Analytics'
+                        : 'AI On/Off, Templates & Analytics',
+                  },
+                  {
+                    id: 'tickets',
+                    label: `Support Tickets (${supportTickets.length})`,
+                  },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setOwnerSubTab(tab.id)}
+                  className={`px-3 py-1.5 rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    ownerSubTab === tab.id
+                      ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
 
-          <AdminCalendarPanel
-            language={language}
-            currency={currency}
-            bookings={bookings}
-            merchants={merchants}
-            packages={packages}
-            usersList={usersList}
-            onPreviewInvoice={(b) => setPreviewInvoiceBooking(b)}
-            onOpenDynamicQris={(b) => {
-              setDynamicQrisBookingId(b.id);
-              setDynamicQrisOpen(true);
-            }}
-            onCancelBooking={(b) => handleBookingLifecycle(b, 'cancelled')}
-            onQuickUpdateBooking={handleQuickUpdateBooking}
-          />
+          {ownerSubTab === 'operations' && (
+            <div className="space-y-8">
+              <BusinessOwnerPanel
+                language={language}
+                currency={currency}
+                merchants={merchants}
+                packages={packages}
+                bookings={bookings}
+                payments={payments}
+                batchExportLoading={batchExportLoading}
+                onQuickBatchExport={handleBatchExportAccounting}
+                onOpenCreateMerchant={() => setCreateMerchantOpen(true)}
+                onManageBranchCrew={(mId) => {
+                  setSelectedMerchantId(mId);
+                  setActiveRoleTab('photographer');
+                }}
+                onPreviewInvoice={(b) => setPreviewInvoiceBooking(b)}
+                onDownloadInvoicePdf={handleDownloadInvoicePdf}
+                onOpenDynamicQris={(bId) => {
+                  setDynamicQrisBookingId(bId ?? null);
+                  setDynamicQrisOpen(true);
+                }}
+                onNotifyOk={notifyOk}
+                onNotifyErr={notifyErr}
+              />
+
+              <AdminCalendarPanel
+                language={language}
+                currency={currency}
+                bookings={bookings}
+                merchants={merchants}
+                packages={packages}
+                usersList={usersList}
+                onPreviewInvoice={(b) => setPreviewInvoiceBooking(b)}
+                onOpenDynamicQris={(b) => {
+                  setDynamicQrisBookingId(b.id);
+                  setDynamicQrisOpen(true);
+                }}
+                onCancelBooking={(b) => handleBookingLifecycle(b, 'cancelled')}
+                onQuickUpdateBooking={handleQuickUpdateBooking}
+              />
+            </div>
+          )}
+
+          {ownerSubTab === 'governance' && (
+            <PlatformGovernanceAndApiPanel
+              language={language}
+              merchants={merchants}
+              platformSettings={platformSettings}
+              aiEffectiveConfig={aiEffectiveConfig}
+              templateAutoHideSummary={templateAutoHideSummary}
+              onRefreshData={onRefreshData}
+              onNotifyOk={notifyOk}
+              onNotifyErr={notifyErr}
+              onOpenApiDocs={onNavigatePath ? () => onNavigatePath('/api-docs') : undefined}
+            />
+          )}
+
+          {ownerSubTab === 'tickets' && (
+            <SupportTicketPage
+              language={language}
+              user={user}
+              merchants={merchants}
+              initialTickets={supportTickets}
+              onRefreshData={onRefreshData}
+            />
+          )}
         </div>
       )}
 
@@ -1202,8 +1301,13 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                   { id: 'infra', label: 'Env, DB, Storage & SMTP' },
                   { id: 'domains', label: `Custom Domains & SSL (${tenantDomains.length})` },
                   { id: 'kyc_rbac', label: 'e-KYC, Blog Policy & 7-Tier RBAC' },
+                  { id: 'governance', label: 'AI, Templates, Analytics & API Keys' },
+                  { id: 'tickets', label: `Support Tickets (${supportTickets.length})` },
                   { id: 'theme', label: 'Multi-Theme CSS & XML' },
                   { id: 'audit', label: 'Dispatch & Audit Logs' },
+                  ...(environmentPolicy?.mode === 'development'
+                    ? [{ id: 'dev' as const, label: 'Dev Telemetry & Security' }]
+                    : []),
                 ] as const
               ).map((tab) => (
                 <button
@@ -1979,6 +2083,8 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                   mode="admin"
                   language={language}
                   storageConfigJson={platformSettings.storageConfigJson}
+                  cdnVaultStatus={cdnVaultStatus}
+                  ssoUserEmail={user?.email}
                   onRefreshData={onRefreshData}
                   onNotifyOk={notifyOk}
                   onNotifyErr={notifyErr}
@@ -2021,6 +2127,37 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
               onNotifyOk={notifyOk}
               onNotifyErr={notifyErr}
             />
+          )}
+
+          {/* Super Admin: AI Governance, Template Auto-Hide, External Analytics & Public API v1 */}
+          {adminSubTab === 'governance' && (
+            <PlatformGovernanceAndApiPanel
+              language={language}
+              merchants={merchants}
+              platformSettings={platformSettings}
+              aiEffectiveConfig={aiEffectiveConfig}
+              templateAutoHideSummary={templateAutoHideSummary}
+              onRefreshData={onRefreshData}
+              onNotifyOk={notifyOk}
+              onNotifyErr={notifyErr}
+              onOpenApiDocs={onNavigatePath ? () => onNavigatePath('/api-docs') : undefined}
+            />
+          )}
+
+          {/* Super Admin: Support Tickets Desk */}
+          {adminSubTab === 'tickets' && (
+            <SupportTicketPage
+              language={language}
+              user={user}
+              merchants={merchants}
+              initialTickets={supportTickets}
+              onRefreshData={onRefreshData}
+            />
+          )}
+
+          {/* Developer Mode Only: Full Telemetry Ring Buffer & Security Audit */}
+          {adminSubTab === 'dev' && environmentPolicy?.mode === 'development' && (
+            <DeveloperDiagnosticsPanel language={language} />
           )}
 
           {/* Admin: Multi-Theme CSS & XML Theme Studio */}

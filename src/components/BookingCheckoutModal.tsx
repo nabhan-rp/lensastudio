@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  AiFeatureConfig,
   AppCurrency,
   AppLanguage,
   Booking,
@@ -30,6 +31,7 @@ interface BookingCheckoutModalProps {
   currency: AppCurrency;
   user: UserProfile | null;
   environmentPolicy?: EnvironmentPolicy;
+  aiConfig?: AiFeatureConfig;
   onRefreshData: () => Promise<void>;
 }
 
@@ -53,10 +55,12 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
   currency,
   user,
   environmentPolicy,
+  aiConfig,
   onRefreshData,
 }) => {
   const t = TRANSLATIONS[language].booking;
   const allowSimulation = environmentPolicy?.allowPaymentSimulation !== false;
+  const venueAiAllowed = aiConfig ? Boolean(aiConfig.globalAiEnabled && aiConfig.venueAiEnabled) : true;
 
   const availableMerchants =
     tenancyMode === 'single_merchant'
@@ -554,61 +558,65 @@ export const BookingCheckoutModal: React.FC<BookingCheckoutModalProps> = ({
                 />
               </div>
 
-              <div className="mt-2.5 flex gap-2">
-                <input
-                  type="text"
-                  placeholder={
-                    language === 'id'
-                      ? 'Cari inspirasi lokasi nyata (mis. taman heritage Jakarta, resort Ubud)...'
-                      : 'Scout real venues via Google Maps Grounding (e.g. heritage courtyard Ubud)...'
-                  }
-                  value={venueQuery}
-                  onChange={(e) => setVenueQuery(e.target.value)}
-                  className="flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={handleScoutVenues}
-                  disabled={scouting}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-subtle)] cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Search className="w-3.5 h-3.5" />
-                  <span>{scouting ? '...' : t.scoutVenue}</span>
-                </button>
-              </div>
-
-              {(venueResults.length > 0 || venueSummary) && (
-                <div className="mt-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 text-xs space-y-2">
-                  {venueSummary && (
-                    <p className="text-[var(--text-muted)] leading-relaxed">{venueSummary}</p>
-                  )}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {venueResults.map((place, idx) => (
-                      <div
-                        key={idx}
-                        className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setVenueName(place.title)}
-                          className="flex items-center gap-1.5 text-left font-medium text-[var(--text-primary)] hover:underline truncate cursor-pointer"
-                        >
-                          <MapPin className="w-3.5 h-3.5 shrink-0 text-[var(--accent-primary)]" />
-                          <span className="truncate">{place.title}</span>
-                        </button>
-                        <a
-                          href={place.uri}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
-                          title="Open in Google Maps"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                      </div>
-                    ))}
+              {venueAiAllowed && (
+                <>
+                  <div className="mt-2.5 flex gap-2">
+                    <input
+                      type="text"
+                      placeholder={
+                        language === 'id'
+                          ? 'Cari inspirasi lokasi nyata (mis. taman heritage Jakarta, resort Ubud)...'
+                          : 'Scout real venues via Google Maps Grounding (e.g. heritage courtyard Ubud)...'
+                      }
+                      value={venueQuery}
+                      onChange={(e) => setVenueQuery(e.target.value)}
+                      className="flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleScoutVenues}
+                      disabled={scouting}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-subtle)] cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                      <span>{scouting ? '...' : t.scoutVenue}</span>
+                    </button>
                   </div>
-                </div>
+
+                  {(venueResults.length > 0 || venueSummary) && (
+                    <div className="mt-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 text-xs space-y-2">
+                      {venueSummary && (
+                        <p className="text-[var(--text-muted)] leading-relaxed">{venueSummary}</p>
+                      )}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {venueResults.map((place, idx) => (
+                          <div
+                            key={idx}
+                            className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setVenueName(place.title)}
+                              className="flex items-center gap-1.5 text-left font-medium text-[var(--text-primary)] hover:underline truncate cursor-pointer"
+                            >
+                              <MapPin className="w-3.5 h-3.5 shrink-0 text-[var(--accent-primary)]" />
+                              <span className="truncate">{place.title}</span>
+                            </button>
+                            <a
+                              href={place.uri}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+                              title="Open in Google Maps"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
 

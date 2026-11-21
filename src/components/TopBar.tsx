@@ -1,7 +1,7 @@
 import React from 'react';
 import { AppCurrency, AppLanguage, TenancyMode, ThemeMode, UserProfile } from '../types/platform.ts';
 import { TRANSLATIONS } from '../i18n/translations.ts';
-import { Monitor, Moon, Sun, ShieldCheck, LogOut, Menu, X } from 'lucide-react';
+import { Monitor, Moon, Sun, ShieldCheck, LogOut, Menu, X, UserCheck } from 'lucide-react';
 
 interface TopBarProps {
   language: AppLanguage;
@@ -12,8 +12,12 @@ interface TopBarProps {
   onThemeModeChange: (mode: ThemeMode) => void;
   tenancyMode: TenancyMode;
   onTenancyModeChange: (mode: TenancyMode) => void;
-  activeSection: 'storefront' | 'dashboard';
-  onNavigateSection: (sec: 'storefront' | 'dashboard', anchor?: string) => void;
+  currentPath: string;
+  previewTenantDomain?: string;
+  aiEnabled: boolean;
+  demoAuthAvailable: boolean;
+  onNavigatePath: (path: string) => void;
+  onOpenDemoSimulator: () => void;
   onOpenBooking: () => void;
   user: UserProfile | null;
   isSigningIn: boolean;
@@ -32,8 +36,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   onThemeModeChange,
   tenancyMode,
   onTenancyModeChange,
-  activeSection,
-  onNavigateSection,
+  currentPath,
+  previewTenantDomain,
+  aiEnabled,
+  demoAuthAvailable,
+  onNavigatePath,
+  onOpenDemoSimulator,
   onOpenBooking,
   user,
   isSigningIn,
@@ -45,60 +53,59 @@ export const TopBar: React.FC<TopBarProps> = ({
   const t = TRANSLATIONS[language];
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
 
+  const buildHref = (path: string) => {
+    if (!previewTenantDomain) return path;
+    return `${path}?tenant_domain=${encodeURIComponent(previewTenantDomain)}`;
+  };
+
+  const isActive = (prefix: string) => {
+    if (prefix === '/') return currentPath === '/';
+    return currentPath === prefix || currentPath.startsWith(`${prefix}/`);
+  };
+
+  const primaryLinks = [
+    { path: '/studios', label: t.nav.studios },
+    { path: '/portfolio', label: t.nav.portfolio },
+    { path: '/packages', label: t.nav.packages },
+    { path: '/blog', label: t.nav.blog },
+    { path: '/dashboard', label: t.nav.dashboard },
+  ];
+
+  const handleLinkClick = (e: React.MouseEvent, path: string) => {
+    e.preventDefault();
+    setMobileMenuOpen(false);
+    onNavigatePath(path);
+  };
+
   return (
     <>
       <header className="sticky top-0 z-40 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-[1360px] items-center justify-between gap-8 px-6 py-4">
           {/* Zone 1: Single-line Brand Wordmark */}
-          <button
-            type="button"
-            onClick={() => onNavigateSection('storefront')}
+          <a
+            href={buildHref('/')}
+            onClick={(e) => handleLinkClick(e, '/')}
             className="font-display text-lg font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer"
           >
             {studioBrandName}
-          </button>
+          </a>
 
-          {/* Zone 2: 4-5 Concise Single-Line Navigation Links */}
+          {/* Zone 2: 5 Concise Single-Line 1-Slash Clean Route Links */}
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[var(--text-muted)]">
-            <button
-              type="button"
-              onClick={() => onNavigateSection('storefront', 'studios')}
-              className="hover:text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {t.nav.studios}
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigateSection('storefront', 'portfolio')}
-              className="hover:text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {t.nav.portfolio}
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigateSection('storefront', 'packages')}
-              className="hover:text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {t.nav.packages}
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigateSection('storefront', 'blog')}
-              className="hover:text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {t.nav.blog}
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigateSection('dashboard')}
-              className={`transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeSection === 'dashboard'
-                  ? 'text-[var(--text-primary)] underline underline-offset-4'
-                  : 'hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {t.nav.dashboard}
-            </button>
+            {primaryLinks.map((item) => (
+              <a
+                key={item.path}
+                href={buildHref(item.path)}
+                onClick={(e) => handleLinkClick(e, item.path)}
+                className={`transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isActive(item.path)
+                    ? 'text-[var(--text-primary)] underline underline-offset-4'
+                    : 'hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {item.label}
+              </a>
+            ))}
           </nav>
 
           {/* Zone 3: 1 Primary Action + Mobile Drawer Toggle */}
@@ -123,66 +130,43 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {mobileMenuOpen && (
           <div className="md:hidden border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-4 flex flex-col gap-3 text-sm">
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                onNavigateSection('storefront', 'studios');
-              }}
+            {primaryLinks.map((item) => (
+              <a
+                key={item.path}
+                href={buildHref(item.path)}
+                onClick={(e) => handleLinkClick(e, item.path)}
+                className={`text-left py-2 ${
+                  isActive(item.path)
+                    ? 'font-semibold text-[var(--text-primary)]'
+                    : 'text-[var(--text-primary)]'
+                }`}
+              >
+                {item.label}
+              </a>
+            ))}
+            {aiEnabled && (
+              <a
+                href={buildHref('/concierge')}
+                onClick={(e) => handleLinkClick(e, '/concierge')}
+                className="text-left py-2 text-[var(--text-primary)]"
+              >
+                AI Concierge &amp; Moodboard
+              </a>
+            )}
+            <a
+              href={buildHref('/support')}
+              onClick={(e) => handleLinkClick(e, '/support')}
               className="text-left py-2 text-[var(--text-primary)]"
             >
-              {t.nav.studios}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                onNavigateSection('storefront', 'portfolio');
-              }}
+              {t.nav.support}
+            </a>
+            <a
+              href={buildHref('/api-docs')}
+              onClick={(e) => handleLinkClick(e, '/api-docs')}
               className="text-left py-2 text-[var(--text-primary)]"
             >
-              {t.nav.portfolio}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                onNavigateSection('storefront', 'packages');
-              }}
-              className="text-left py-2 text-[var(--text-primary)]"
-            >
-              {t.nav.packages}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                onNavigateSection('storefront', 'blog');
-              }}
-              className="text-left py-2 text-[var(--text-primary)]"
-            >
-              {t.nav.blog}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                onNavigateSection('dashboard');
-              }}
-              className="text-left py-2 text-[var(--text-primary)] font-semibold"
-            >
-              {t.nav.dashboard}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                onNavigateSection('storefront', 'faq');
-              }}
-              className="text-left py-2 text-[var(--text-primary)]"
-            >
-              {t.nav.faq}
-            </button>
+              {t.nav.apiDocs}
+            </a>
           </div>
         )}
       </header>
@@ -190,7 +174,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       {/* Workspace Utility Strip (outside Top Bar Contract) */}
       <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
         <div className="mx-auto flex max-w-[1360px] flex-wrap items-center justify-between gap-4 px-6 py-2.5 text-xs">
-          <div className="flex flex-wrap items-center gap-4">
+          <div className="flex flex-wrap items-center gap-3">
             {/* Tenancy Switcher */}
             <div className="flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5">
               <button
@@ -308,12 +292,56 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <span>Night</span>
               </button>
             </div>
+
+            {/* Secondary Clean Routes */}
+            <div className="hidden lg:flex items-center gap-4 pl-2 border-l border-[var(--border-hairline)] text-[var(--text-muted)]">
+              {aiEnabled && (
+                <a
+                  href={buildHref('/concierge')}
+                  onClick={(e) => handleLinkClick(e, '/concierge')}
+                  className={`hover:text-[var(--text-primary)] whitespace-nowrap shrink-0 ${
+                    isActive('/concierge') ? 'text-[var(--text-primary)] font-semibold' : ''
+                  }`}
+                >
+                  AI Studio
+                </a>
+              )}
+              <a
+                href={buildHref('/support')}
+                onClick={(e) => handleLinkClick(e, '/support')}
+                className={`hover:text-[var(--text-primary)] whitespace-nowrap shrink-0 ${
+                  isActive('/support') ? 'text-[var(--text-primary)] font-semibold' : ''
+                }`}
+              >
+                {t.nav.support}
+              </a>
+              <a
+                href={buildHref('/api-docs')}
+                onClick={(e) => handleLinkClick(e, '/api-docs')}
+                className={`hover:text-[var(--text-primary)] whitespace-nowrap shrink-0 ${
+                  isActive('/api-docs') ? 'text-[var(--text-primary)] font-semibold' : ''
+                }`}
+              >
+                {t.nav.apiDocs}
+              </a>
+            </div>
           </div>
 
-          {/* Auth Zone */}
-          <div className="flex items-center gap-3">
+          {/* Auth & Demo Simulator Zone */}
+          <div className="flex items-center gap-2.5">
+            {demoAuthAvailable && (
+              <button
+                type="button"
+                onClick={onOpenDemoSimulator}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-canvas)] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <UserCheck className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                <span>{language === 'id' ? 'Akun Demo' : 'Demo Roles'}</span>
+              </button>
+            )}
+
             {user ? (
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2.5">
                 <span className="text-[var(--text-muted)] whitespace-nowrap font-mono-tabular">
                   {user.fullName || user.email} · {user.role}
                   {user.role === 'staff' && user.staffDepartment ? `/${user.staffDepartment}` : ''}

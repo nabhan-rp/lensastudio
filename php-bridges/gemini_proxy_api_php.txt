@@ -22,7 +22,15 @@ if ($apiKey === '') {
 
 $input = json_decode(file_get_contents('php://input') ?: '{}', true);
 $prompt = trim((string) ($input['message'] ?? ''));
-$model = (string) ($input['model'] ?? 'gemini-4-hydrogen');
+$requestedModel = (string) ($input['model'] ?? 'gemini-4-hydrogen');
+$allowedModels = [
+    'gemini-4-hydrogen',
+    'gemini-4-carbon',
+    'gemini-3.1-flash-lite-preview',
+    'gemma-4-26b-a4b-it',
+    'gemma-4-31b-it',
+];
+$model = in_array($requestedModel, $allowedModels, true) ? $requestedModel : 'gemini-4-hydrogen';
 
 if ($prompt === '') {
     http_response_code(400);

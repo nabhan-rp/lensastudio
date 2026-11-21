@@ -2,6 +2,7 @@ import React from 'react';
 import {
   AppLanguage,
   Booking,
+  CdnVaultPublicStatus,
   DriveFileRecord,
   GoogleDriveBackupConfig,
   GoogleDriveCdnConfig,
@@ -9,8 +10,11 @@ import {
   StorageConfig,
 } from '../types/platform.ts';
 import {
+  clearIsolatedCdnSession,
   getFirebaseIdToken,
+  getIsolatedCdnAccessToken,
   getWorkspaceAccessToken,
+  signInWithGoogleForCdnOnly,
   signInWithGoogleSSO,
 } from '../lib/firebase.ts';
 import {
@@ -24,16 +28,20 @@ import {
   FolderOpen,
   Globe,
   HardDrive,
+  KeyRound,
   Lock,
   RefreshCw,
   RotateCcw,
   Trash2,
+  Unlink,
 } from 'lucide-react';
 
 interface DriveBackupAndCdnPanelProps {
   mode: 'admin' | 'photographer';
   language: AppLanguage;
   storageConfigJson: string;
+  cdnVaultStatus?: CdnVaultPublicStatus;
+  ssoUserEmail?: string;
   selectedMerchant?: Merchant;
   merchantBookings?: Booking[];
   onRefreshData: () => Promise<void>;
@@ -117,6 +125,8 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
   mode,
   language,
   storageConfigJson,
+  cdnVaultStatus,
+  ssoUserEmail,
   selectedMerchant,
   merchantBookings = [],
   onRefreshData,
@@ -137,15 +147,39 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
     initialParsed.googleDriveCdn
   );
 
+  const effectiveVaultStatus: CdnVaultPublicStatus = React.useMemo(() => {
+    if (cdnVaultStatus) return cdnVaultStatus;
+    if (initialParsed.googleDriveCdn.cdnAuthMeta) return initialParsed.googleDriveCdn.cdnAuthMeta;
+    return {
+      linked: false,
+      authMode: 'none',
+      linkedCdnEmail: '',
+      linkedAt: '',
+      isPersistent: false,
+    };
+  }, [cdnVaultStatus, initialParsed]);
+
   React.useEffect(() => {
     setBackupConfig(initialParsed.googleDriveBackup);
     setCdnConfig(initialParsed.googleDriveCdn);
   }, [initialParsed]);
 
   const [workspaceReady, setWorkspaceReady] = React.useState<boolean>(() =>
-    Boolean(getWorkspaceAccessToken())
+    Boolean(getWorkspaceAccessToken() || getIsolatedCdnAccessToken() || effectiveVaultStatus.linked)
   );
   const [connectingGoogle, setConnectingGoogle] = React.useState(false);
+
+  // Separated CDN Vault linking form state
+  const [vaultLinkTab, setVaultLinkTab] = React.useState<
+    'service_account' | 'oauth_refresh_token' | 'isolated_oauth_token'
+  >('service_account');
+  const [saJsonText, setSaJsonText] = React.useState('');
+  const [saEmailHint, setSaEmailHint] = React.useState('');
+  const [oauthClientId, setOauthClientId] = React.useState('');
+  const [oauthClientSecret, setOauthClientSecret] = React.useState('');
+  const [oauthRefreshToken, setOauthRefreshToken] = React.useState('');
+  const [oauthCdnEmail, setOauthCdnEmail] = React.useState('');
+  const [savingVault, setSavingVault] = React.useState(false);
 
   const [backupFiles, setBackupFiles] = React.useState<DriveFileRecord[]>([]);
   const [loadingBackups, setLoadingBackups] = React.useState(false);
@@ -162,25 +196,38 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
   const [runningConfirm, setRunningConfirm] = React.useState(false);
 
   const isId = language === 'id';
+  const cdnReady = Boolean(
+    effectiveVaultStatus.linked || getWorkspaceAccessToken() || getIsolatedCdnAccessToken()
+  );
 
   const getAuthHeaders = React.useCallback(async () => {
     const idToken = await getFirebaseIdToken();
-    const wsToken = getWorkspaceAccessToken();
-    if (!idToken || !wsToken) {
+    const wsToken = getIsolatedCdnAccessToken() || getWorkspaceAccessToken();
+    if (!idToken) {
+      throw new Error(
+        isId
+          ? 'Silakan login SSO terlebih dahulu untuk mengakses endpoint Google Drive.'
+          : 'Please sign in first to access Google Drive endpoints.'
+      );
+    }
+    if (!wsToken && !effectiveVaultStatus.linked) {
       setWorkspaceReady(false);
       throw new Error(
         isId
-          ? 'Silakan hubungkan akun Google Drive (Sign in with Google) terlebih dahulu.'
-          : 'Please sign in with Google to authorize Google Drive API access.'
+          ? 'Silakan hubungkan akun Google Drive CDN atau vault terenkripsi terlebih dahulu.'
+          : 'Please connect Google Drive CDN or configure the encrypted server vault first.'
       );
     }
     setWorkspaceReady(true);
-    return {
+    const headers: Record<string, string> = {
       Authorization: `Bearer ${idToken}`,
-      'X-Workspace-Token': wsToken,
       'Content-Type': 'application/json',
     };
-  }, [isId]);
+    if (wsToken) {
+      headers['X-Workspace-Token'] = wsToken;
+    }
+    return headers;
+  }, [isId, effectiveVaultStatus.linked]);
 
   const handleGoogleConnect = async () => {
     setConnectingGoogle(true);
@@ -197,11 +244,11 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
           avatarUrl: res.user.photoURL,
         }),
       });
-      setWorkspaceReady(Boolean(res.workspaceAccessToken));
+      setWorkspaceReady(Boolean(res.workspaceAccessToken || effectiveVaultStatus.linked));
       onNotifyOk(
         isId
-          ? 'Akun Google Drive berhasil terhubung (drive.file + appDataFolder).'
-          : 'Google Drive connected (app-managed files & private AppData).'
+          ? 'Akun Google SSO & Backup Drive terhubung (drive.file + appDataFolder).'
+          : 'Google SSO & Backup Drive connected (app-managed files & private AppData).'
       );
       await onRefreshData();
     } catch (err: any) {
@@ -211,8 +258,140 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
     }
   };
 
+  const handleLinkIsolatedCdnAccount = async () => {
+    setSavingVault(true);
+    try {
+      const idToken = await getFirebaseIdToken();
+      if (!idToken) {
+        throw new Error(
+          isId
+            ? 'Login sebagai Admin terlebih dahulu sebelum menautkan akun Google CDN terpisah.'
+            : 'Please sign in as Admin before linking a separated CDN Google account.'
+        );
+      }
+      const cdnAuthResult = await signInWithGoogleForCdnOnly();
+      const res = await fetch('/api/drive/cdn-auth', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          authMode: 'isolated_oauth_token',
+          linkedCdnEmail: cdnAuthResult.email,
+          accessToken: cdnAuthResult.accessToken,
+          expiresInSeconds: 3500,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save isolated CDN token');
+      onNotifyOk(
+        isId
+          ? `Akun CDN terpisah (${cdnAuthResult.email}) tertaut ke server vault tanpa mengubah akun SSO (${ssoUserEmail || 'SSO'}).`
+          : `Isolated CDN account (${cdnAuthResult.email}) saved to server vault without altering SSO (${ssoUserEmail || 'SSO'}).`
+      );
+      await onRefreshData();
+    } catch (err: any) {
+      onNotifyErr(err?.message || 'Isolated CDN Google Sign-In failed');
+    } finally {
+      setSavingVault(false);
+    }
+  };
+
+  const handleSaveServiceAccountVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingVault(true);
+    try {
+      const idToken = await getFirebaseIdToken();
+      if (!idToken) throw new Error('Admin sign-in required.');
+      const res = await fetch('/api/drive/cdn-auth', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          authMode: 'service_account',
+          linkedCdnEmail: saEmailHint.trim(),
+          serviceAccountJson: saJsonText.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to encrypt Service Account');
+      setSaJsonText('');
+      onNotifyOk(
+        isId
+          ? `Service Account CDN (${data.status.linkedCdnEmail}) dienkripsi AES-256-GCM permanen di server.`
+          : `Service Account (${data.status.linkedCdnEmail}) encrypted with AES-256-GCM permanently on server.`
+      );
+      await onRefreshData();
+    } catch (err: any) {
+      onNotifyErr(err?.message || 'Service account link failed');
+    } finally {
+      setSavingVault(false);
+    }
+  };
+
+  const handleSaveRefreshTokenVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingVault(true);
+    try {
+      const idToken = await getFirebaseIdToken();
+      if (!idToken) throw new Error('Admin sign-in required.');
+      const res = await fetch('/api/drive/cdn-auth', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          authMode: 'oauth_refresh_token',
+          linkedCdnEmail: oauthCdnEmail.trim(),
+          clientId: oauthClientId.trim(),
+          clientSecret: oauthClientSecret.trim(),
+          refreshToken: oauthRefreshToken.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save Refresh Token vault');
+      setOauthClientSecret('');
+      setOauthRefreshToken('');
+      onNotifyOk(
+        isId
+          ? `OAuth2 Refresh Token CDN (${data.status.linkedCdnEmail}) tersimpan permanen & terenkripsi.`
+          : `OAuth2 Refresh Token (${data.status.linkedCdnEmail}) saved encrypted on server.`
+      );
+      await onRefreshData();
+    } catch (err: any) {
+      onNotifyErr(err?.message || 'OAuth Refresh Token link failed');
+    } finally {
+      setSavingVault(false);
+    }
+  };
+
+  const handleUnlinkCdnVault = async () => {
+    setSavingVault(true);
+    try {
+      const idToken = await getFirebaseIdToken();
+      if (!idToken) throw new Error('Admin sign-in required.');
+      const res = await fetch('/api/drive/cdn-auth', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to unlink CDN vault');
+      await clearIsolatedCdnSession();
+      onNotifyOk(isId ? 'Tautan akun CDN Google Drive dilepas.' : 'Drive CDN vault unlinked.');
+      await onRefreshData();
+    } catch (err: any) {
+      onNotifyErr(err?.message || 'Unlink failed');
+    } finally {
+      setSavingVault(false);
+    }
+  };
+
   const loadBackupFiles = React.useCallback(async () => {
-    if (!getWorkspaceAccessToken()) return;
+    if (!getWorkspaceAccessToken() && !effectiveVaultStatus.linked) return;
     setLoadingBackups(true);
     try {
       const headers = await getAuthHeaders();
@@ -225,10 +404,12 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
     } finally {
       setLoadingBackups(false);
     }
-  }, [getAuthHeaders, onNotifyErr]);
+  }, [getAuthHeaders, onNotifyErr, effectiveVaultStatus.linked]);
 
   const loadCdnFiles = React.useCallback(async () => {
-    if (!getWorkspaceAccessToken()) return;
+    if (!getWorkspaceAccessToken() && !getIsolatedCdnAccessToken() && !effectiveVaultStatus.linked) {
+      return;
+    }
     setLoadingCdn(true);
     try {
       const headers = await getAuthHeaders();
@@ -241,17 +422,20 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
     } finally {
       setLoadingCdn(false);
     }
-  }, [getAuthHeaders, onNotifyErr]);
+  }, [getAuthHeaders, onNotifyErr, effectiveVaultStatus.linked]);
 
   React.useEffect(() => {
-    if (getWorkspaceAccessToken()) {
-      setWorkspaceReady(true);
+    const ready = Boolean(
+      getWorkspaceAccessToken() || getIsolatedCdnAccessToken() || effectiveVaultStatus.linked
+    );
+    setWorkspaceReady(ready);
+    if (ready) {
       if (mode === 'admin') {
         loadBackupFiles();
       }
       loadCdnFiles();
     }
-  }, [mode, loadBackupFiles, loadCdnFiles]);
+  }, [mode, loadBackupFiles, loadCdnFiles, effectiveVaultStatus.linked]);
 
   const persistDriveConfig = async (
     updates: {
@@ -591,6 +775,231 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
       )}
 
       {!workspaceReady && renderGoogleSignInPrompt()}
+
+      {/* ==================== ISOLATED GOOGLE SSO vs PERMANENT ENCRYPTED DRIVE CDN VAULT ==================== */}
+      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border-hairline)] pb-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 font-display text-sm font-semibold text-[var(--text-primary)]">
+              <KeyRound className="w-4 h-4 text-[var(--accent-primary)]" />
+              <span>
+                {isId
+                  ? 'Isolasi Akun Google SSO vs. CDN Vault Terenkripsi (Server-Side Permanen)'
+                  : 'Isolated Google SSO vs. Permanent Encrypted Drive CDN Vault'}
+              </span>
+            </div>
+            <p className="text-[var(--text-muted)]">
+              {isId
+                ? 'Kredensial Google Drive CDN disimpan terenkripsi AES-256-GCM di server agar tetap aktif permanen meski hapus cookie, incognito, atau beda perangkat — tanpa mengubah akun Google SSO Anda.'
+                : 'CDN Drive credentials are encrypted with AES-256-GCM on the server so uploads remain active across incognito windows, cookie clears, and devices without altering your Google SSO identity.'}
+            </p>
+          </div>
+
+          {effectiveVaultStatus.linked && mode === 'admin' && (
+            <button
+              type="button"
+              onClick={handleUnlinkCdnVault}
+              disabled={savingVault}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-500/40 text-red-600 dark:text-red-400 hover:bg-red-500/10 font-semibold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Unlink className="w-3.5 h-3.5" />
+              <span>{isId ? 'Putuskan Tautan CDN' : 'Unlink CDN Vault'}</span>
+            </button>
+          )}
+        </div>
+
+        {/* Live Session Boundary Readout */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 font-mono-tabular">
+          <div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              {isId ? 'Akun Google SSO Aktif' : 'Active Google SSO Identity'}
+            </div>
+            <div className="mt-1 font-semibold text-[var(--text-primary)] truncate">
+              {ssoUserEmail || (isId ? 'Belum login SSO' : 'Not signed in')}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              {isId ? 'Akun Google Drive CDN' : 'Linked Drive CDN Account'}
+            </div>
+            <div className="mt-1 font-semibold text-[var(--text-primary)] truncate">
+              {effectiveVaultStatus.linked
+                ? effectiveVaultStatus.linkedCdnEmail || 'Configured'
+                : isId
+                  ? 'Mengikuti Sesi Browser'
+                  : 'Fallback to Browser Workspace'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              {isId ? 'Persistensi Auth Server' : 'Server Auth Persistence'}
+            </div>
+            <div className="mt-1 font-semibold text-[var(--text-primary)]">
+              {effectiveVaultStatus.linked
+                ? `${effectiveVaultStatus.authMode} · ${
+                    effectiveVaultStatus.isPersistent ? 'Permanent Vault' : 'Isolated Session'
+                  }`
+                : 'Unlinked'}
+            </div>
+          </div>
+        </div>
+
+        {mode === 'admin' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] w-fit">
+              {(
+                [
+                  { id: 'service_account', label: '1. Service Account JSON (Permanent)' },
+                  { id: 'oauth_refresh_token', label: '2. OAuth2 Refresh Token (Permanent)' },
+                  { id: 'isolated_oauth_token', label: '3. Isolated Google Popup (No SSO Clash)' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setVaultLinkTab(tab.id)}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    vaultLinkTab === tab.id
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {vaultLinkTab === 'service_account' && (
+              <form onSubmit={handleSaveServiceAccountVault} className="space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[var(--text-muted)] mb-1">
+                      {isId ? 'Upload File Key JSON Service Account' : 'Upload Service Account JSON File'}
+                    </label>
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        const text = await file.text();
+                        setSaJsonText(text);
+                      }}
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 file:mr-3 file:rounded file:border-0 file:bg-[var(--bg-subtle)] file:px-2.5 file:py-1"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[var(--text-muted)] mb-1">
+                      {isId ? 'Label Email CDN (Opsional)' : 'CDN Email Label (Optional)'}
+                    </label>
+                    <input
+                      type="email"
+                      placeholder="cdn-storage@yourstudio.iam.gserviceaccount.com"
+                      value={saEmailHint}
+                      onChange={(e) => setSaEmailHint(e.target.value)}
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                    />
+                  </div>
+                </div>
+                <textarea
+                  rows={3}
+                  required
+                  placeholder='{"type":"service_account","project_id":"...","client_email":"...","private_key":"-----BEGIN PRIVATE KEY-----..."}'
+                  value={saJsonText}
+                  onChange={(e) => setSaJsonText(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 font-mono-tabular text-[11px]"
+                />
+                <button
+                  type="submit"
+                  disabled={savingVault}
+                  className="px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer"
+                >
+                  {savingVault
+                    ? 'Encrypting...'
+                    : isId
+                      ? 'Simpan & Enkripsi Service Account Permanen'
+                      : 'Encrypt & Save Permanent Service Account'}
+                </button>
+              </form>
+            )}
+
+            {vaultLinkTab === 'oauth_refresh_token' && (
+              <form onSubmit={handleSaveRefreshTokenVault} className="space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <input
+                    type="email"
+                    required
+                    placeholder="Linked Drive Email (e.g. cdnsaya@gmail.com)"
+                    value={oauthCdnEmail}
+                    onChange={(e) => setOauthCdnEmail(e.target.value)}
+                    className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                  />
+                  <input
+                    type="text"
+                    required
+                    placeholder="Google OAuth Client ID"
+                    value={oauthClientId}
+                    onChange={(e) => setOauthClientId(e.target.value)}
+                    className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                  />
+                  <input
+                    type="password"
+                    required
+                    placeholder="Google OAuth Client Secret"
+                    value={oauthClientSecret}
+                    onChange={(e) => setOauthClientSecret(e.target.value)}
+                    className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                  />
+                  <input
+                    type="password"
+                    required
+                    placeholder="Offline Refresh Token (1//0...)"
+                    value={oauthRefreshToken}
+                    onChange={(e) => setOauthRefreshToken(e.target.value)}
+                    className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingVault}
+                  className="px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer"
+                >
+                  {savingVault
+                    ? 'Saving...'
+                    : isId
+                      ? 'Simpan & Enkripsi Refresh Token Permanen'
+                      : 'Encrypt & Save Permanent Refresh Token'}
+                </button>
+              </form>
+            )}
+
+            {vaultLinkTab === 'isolated_oauth_token' && (
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+                <p className="text-[var(--text-muted)] max-w-xl leading-relaxed">
+                  {isId
+                    ? 'Membuka jendela pemilihan akun Google terisolasi khusus untuk CDN Drive (lensastudio-cdn-auth). Login akun cdnsaya@gmail.com di sini tidak akan mengganggu atau me-logout akun SSO akunsaya@gmail.com.'
+                    : 'Opens an isolated Google account picker dedicated strictly to Drive CDN (lensastudio-cdn-auth). Signing into cdnsaya@gmail.com here will never alter or sign out your primary Google SSO identity.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleLinkIsolatedCdnAccount}
+                  disabled={savingVault}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>
+                    {savingVault
+                      ? 'Authorizing CDN...'
+                      : isId
+                        ? 'Login Akun Google Khusus CDN'
+                        : 'Authorize Isolated CDN Google Account'}
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* ==================== SECTION A (ADMIN ONLY): GOOGLE DRIVE BACKUP (SEPARATED) ==================== */}
       {mode === 'admin' && (
@@ -981,7 +1390,7 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
               <button
                 type="button"
                 onClick={handleUploadCdnFile}
-                disabled={!workspaceReady || !cdnConfig.enabled || !selectedFile}
+                disabled={!cdnReady || !cdnConfig.enabled || !selectedFile}
                 className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
               >
                 <HardDrive className="w-3.5 h-3.5" />
@@ -990,7 +1399,7 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
               <button
                 type="button"
                 onClick={loadCdnFiles}
-                disabled={!workspaceReady || loadingCdn}
+                disabled={!cdnReady || loadingCdn}
                 className="px-3 py-2 rounded-lg border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
                 title="Refresh CDN Assets"
               >

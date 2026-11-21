@@ -4,6 +4,9 @@ import {
   BlogComment,
   BlogCommentPolicy,
   BlogPost,
+  BlogRatingRecord,
+  BlogReactionRecord,
+  BlogReactionType,
   Merchant,
   PlatformSettings,
   UserProfile,
@@ -15,10 +18,15 @@ import { ResilientPhoto } from './PortfolioLightbox.tsx';
 import {
   BookOpen,
   Check,
+  CornerDownRight,
+  Heart,
   MessageSquare,
   PenSquare,
   Send,
   Shield,
+  Sparkles,
+  Star,
+  ThumbsUp,
   Trash2,
   X,
 } from 'lucide-react';
@@ -27,12 +35,16 @@ interface BlogAndNewsSectionProps {
   language: AppLanguage;
   posts: BlogPost[];
   comments: BlogComment[];
+  reactions?: BlogReactionRecord[];
+  ratings?: BlogRatingRecord[];
+  initialSlug?: string;
   merchants: Merchant[];
   platformSettings: PlatformSettings;
   user: UserProfile | null;
   scopedMerchantId: number | 'all';
   onRefreshData: () => Promise<void>;
   onSignIn: () => void;
+  onNavigate?: (path: string) => void;
 }
 
 function parseBlogConfigClient(rawJson?: string): {
@@ -54,17 +66,25 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
   language,
   posts,
   comments,
+  reactions = [],
+  ratings = [],
+  initialSlug,
   merchants,
   platformSettings,
   user,
   scopedMerchantId,
   onRefreshData,
   onSignIn,
+  onNavigate,
 }) => {
+  const isId = language === 'id';
   const t = TRANSLATIONS[language].sections;
   const [selectedCategory, setSelectedCategory] = React.useState<string>('ALL');
-  const [activePost, setActivePost] = React.useState<BlogPost | null>(null);
+  const [activePostId, setActivePostId] = React.useState<number | null>(null);
   const [composerOpen, setComposerOpen] = React.useState(false);
+
+  // Per-browser guest identifier held in memory
+  const guestClientKeyRef = React.useRef(`reader-${Math.random().toString(36).slice(2, 10)}`);
 
   // Publish Post Form
   const [newTitle, setNewTitle] = React.useState('');
@@ -78,15 +98,30 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
   );
   const [publishing, setPublishing] = React.useState(false);
 
-  // Public / Member Comment Form
+  // Comment & Threaded Reply Form
   const [guestName, setGuestName] = React.useState('');
   const [guestEmail, setGuestEmail] = React.useState('');
   const [commentBody, setCommentBody] = React.useState('');
+  const [replyingToId, setReplyingToId] = React.useState<number | null>(null);
+  const [replyText, setReplyText] = React.useState('');
   const [submittingComment, setSubmittingComment] = React.useState(false);
+  const [submittingReaction, setSubmittingReaction] = React.useState('');
+  const [submittingRating, setSubmittingRating] = React.useState(false);
   const [statusMessage, setStatusMessage] = React.useState('');
   const [errorMessage, setErrorMessage] = React.useState('');
 
-  // Quick Governance Controls inside Editorial Reader / Header
+  React.useEffect(() => {
+    if (initialSlug) {
+      const matched = posts.find((p) => p.slug === initialSlug);
+      if (matched) setActivePostId(matched.id);
+    }
+  }, [initialSlug, posts]);
+
+  const activePost = React.useMemo(
+    () => posts.find((p) => p.id === activePostId) || null,
+    [posts, activePostId]
+  );
+
   const blogGovernance = React.useMemo(
     () => parseBlogConfigClient(platformSettings.blogConfigJson),
     [platformSettings.blogConfigJson]
@@ -126,6 +161,88 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
     });
   }, [activePost, comments, caps.canModerateComments, user]);
 
+  const topLevelComments = React.useMemo(
+    () => activePostComments.filter((c) => !c.parentId),
+    [activePostComments]
+  );
+
+  const getRepliesForComment = React.useCallback(
+    (parentId: number) => activePostComments.filter((c) => c.parentId === parentId),
+    [activePostComments]
+  );
+
+  const computeRatingStats = React.useCallback(
+    (postId: number) => {
+      const list = ratings.filter((r) => r.postId === postId);
+      const total = list.length;
+      const sum = list.reduce((acc, r) => acc + r.rating, 0);
+      const average = total > 0 ? sum / total : 0;
+      const distribution: Record<number, number> = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
+      for (const r of list) {
+        const star = Math.min(5, Math.max(1, Math.round(r.rating)));
+        distribution[star] = (distribution[star] || 0) + 1;
+      }
+      const actorKey = user?.uid || guestClientKeyRef.current;
+      const myRating = list.find((r) => r.actorUid === actorKey)?.rating || 0;
+      return { total, average, distribution, myRating };
+    },
+    [ratings, user?.uid]
+  );
+
+  const handleToggleReaction = async (postId: number, reactionType: BlogReactionType) => {
+    setSubmittingReaction(`${postId}:${reactionType}`);
+    setErrorMessage('');
+    try {
+      const token = await getFirebaseIdToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`/api/blog/posts/${postId}/react`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          reactionType,
+          clientKey: guestClientKeyRef.current,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Reaction failed');
+      await onRefreshData();
+    } catch (err: any) {
+      setErrorMessage(err.message);
+    } finally {
+      setSubmittingReaction('');
+    }
+  };
+
+  const handleSubmitRating = async (postId: number, stars: number) => {
+    setSubmittingRating(true);
+    setErrorMessage('');
+    try {
+      const token = await getFirebaseIdToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`/api/blog/posts/${postId}/rate`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          rating: stars,
+          actorName: user?.fullName || guestName || 'Public Reader',
+          clientKey: guestClientKeyRef.current,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Rating failed');
+      setStatusMessage(
+        isId ? `Rating ${stars}/5 bintang tersimpan.` : `Rated article ${stars}/5 stars.`
+      );
+      await onRefreshData();
+    } catch (err: any) {
+      setErrorMessage(err.message);
+    } finally {
+      setSubmittingRating(false);
+    }
+  };
+
   const handlePublishArticle = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
@@ -135,7 +252,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
       const token = await getFirebaseIdToken();
       if (!token) {
         throw new Error(
-          language === 'id'
+          isId
             ? 'Silakan login terlebih dahulu untuk menerbitkan artikel.'
             : 'Please sign in first to publish an editorial article.'
         );
@@ -163,7 +280,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
       setNewContent('');
       setComposerOpen(false);
       setStatusMessage(
-        language === 'id' ? 'Artikel berhasil dipublikasikan.' : 'Article published to journal.'
+        isId ? 'Artikel berhasil dipublikasikan.' : 'Article published to journal.'
       );
       await onRefreshData();
     } catch (err: any) {
@@ -173,9 +290,8 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
     }
   };
 
-  const handleSubmitComment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activePost) return;
+  const submitCommentPayload = async (content: string, parentId: number | null) => {
+    if (!activePost || !content.trim()) return;
     setErrorMessage('');
     setStatusMessage('');
     setSubmittingComment(true);
@@ -190,21 +306,31 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
         body: JSON.stringify({
           authorName: user?.fullName || guestName || 'Public Reader',
           authorEmail: user?.email || guestEmail,
-          content: commentBody,
+          content: content.trim(),
+          parentId,
         }),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Comment failed');
 
-      setCommentBody('');
+      if (parentId) {
+        setReplyText('');
+        setReplyingToId(null);
+      } else {
+        setCommentBody('');
+      }
       setStatusMessage(
         json.comment?.status === 'pending'
-          ? language === 'id'
+          ? isId
             ? 'Komentar diterima dan menunggu persetujuan Moderator / Admin.'
             : 'Comment submitted and queued for Moderator / Admin approval.'
-          : language === 'id'
-            ? 'Komentar berhasil dipublikasikan.'
-            : 'Comment published.'
+          : parentId
+            ? isId
+              ? 'Balasan komentar dipublikasikan.'
+              : 'Threaded reply published.'
+            : isId
+              ? 'Komentar berhasil dipublikasikan.'
+              : 'Comment published.'
       );
       await onRefreshData();
     } catch (err: any) {
@@ -212,6 +338,11 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
     } finally {
       setSubmittingComment(false);
     }
+  };
+
+  const handleSubmitComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitCommentPayload(commentBody, null);
   };
 
   const handleModerateComment = async (commentId: number, status: 'approved' | 'rejected') => {
@@ -252,12 +383,30 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
 
   const policyLabel = (policy: BlogCommentPolicy) => {
     if (policy === 'approval_required') {
-      return language === 'id' ? 'Moderasi Persetujuan Staf/Admin' : 'Staff / Admin Approval Queue';
+      return isId ? 'Moderasi Persetujuan Staf/Admin' : 'Staff / Admin Approval Queue';
     }
     if (policy === 'sso_required') {
-      return language === 'id' ? 'Wajib Login Google SSO' : 'Google SSO Sign-In Required';
+      return isId ? 'Wajib Login Google SSO' : 'Google SSO Sign-In Required';
     }
-    return language === 'id' ? 'Terbit Instan + Moderasi Staf' : 'Instant Publish + Moderation';
+    return isId ? 'Terbit Instan + Moderasi Staf' : 'Instant Publish + Moderation';
+  };
+
+  const openArticle = (post: BlogPost) => {
+    setErrorMessage('');
+    setStatusMessage('');
+    setReplyingToId(null);
+    setActivePostId(post.id);
+    if (onNavigate) {
+      onNavigate(`/blog/${post.slug}`);
+    }
+  };
+
+  const closeArticle = () => {
+    setActivePostId(null);
+    setReplyingToId(null);
+    if (onNavigate && initialSlug) {
+      onNavigate('/blog');
+    }
   };
 
   const categories = [
@@ -268,10 +417,12 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
     'Platform Updates',
   ];
 
+  const activeStats = activePost ? computeRatingStats(activePost.id) : null;
+
   return (
     <section
       id="blog"
-      className="mx-auto max-w-[1360px] px-6 py-16 border-b border-[var(--border-hairline)]"
+      className="mx-auto max-w-[1360px] px-6 py-12 border-b border-[var(--border-hairline)]"
     >
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-8">
         <div>
@@ -283,7 +434,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
 
         <div className="flex flex-wrap items-center gap-3 text-xs">
           <div className="font-mono-tabular text-[var(--text-muted)]">
-            {language === 'id' ? 'Kebijakan Komentar' : 'Comment Policy'}:{' '}
+            {isId ? 'Kebijakan Komentar' : 'Comment Policy'}:{' '}
             <strong className="text-[var(--text-primary)]">
               {policyLabel(blogGovernance.defaultCommentPolicy)}
             </strong>
@@ -292,29 +443,29 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
             <button
               type="button"
               onClick={() => setComposerOpen((v) => !v)}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer whitespace-nowrap shrink-0"
             >
               <PenSquare className="w-3.5 h-3.5" />
-              <span>{language === 'id' ? 'Tulis Artikel Baru' : 'Write Article'}</span>
+              <span>{isId ? 'Tulis Artikel Baru' : 'Write Article'}</span>
             </button>
           )}
         </div>
       </div>
 
-      {/* Category Filter Strip (Hairline Tabs, Zero Pills) */}
+      {/* Category Filter Strip */}
       <div className="flex flex-wrap items-center gap-4 border-b border-[var(--border-hairline)] pb-4 mb-8 text-xs">
         {categories.map((cat) => (
           <button
             key={cat}
             type="button"
             onClick={() => setSelectedCategory(cat)}
-            className={`pb-1 font-medium transition-colors cursor-pointer ${
+            className={`pb-1 font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
               selectedCategory === cat
                 ? 'text-[var(--text-primary)] border-b-2 border-[var(--accent-primary)]'
                 : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
             }`}
           >
-            {cat === 'ALL' ? (language === 'id' ? 'Semua Topik' : 'All Dispatches') : cat}
+            {cat === 'ALL' ? (isId ? 'Semua Topik' : 'All Dispatches') : cat}
           </button>
         ))}
       </div>
@@ -338,7 +489,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
         >
           <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
             <h3 className="font-display text-sm font-semibold">
-              {language === 'id'
+              {isId
                 ? 'Publikasikan Artikel Jurnal / Berita Studio'
                 : 'Publish Studio Journal / News Dispatch'}
             </h3>
@@ -354,7 +505,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
             <input
               type="text"
               required
-              placeholder={language === 'id' ? 'Judul artikel editorial' : 'Editorial headline'}
+              placeholder={isId ? 'Judul artikel editorial' : 'Editorial headline'}
               value={newTitle}
               onChange={(e) => setNewTitle(e.target.value)}
               className="md:col-span-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
@@ -377,7 +528,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
               className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
             >
               <option value="">
-                {language === 'id' ? 'Jurnal Platform Global' : 'Global Platform Journal'}
+                {isId ? 'Jurnal Platform Global' : 'Global Platform Journal'}
               </option>
               {merchants.map((m) => (
                 <option key={m.id} value={m.id}>
@@ -395,7 +546,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
           </div>
           <input
             type="text"
-            placeholder={language === 'id' ? 'Ringkasan singkat (excerpt)' : 'Short summary excerpt'}
+            placeholder={isId ? 'Ringkasan singkat (excerpt)' : 'Short summary excerpt'}
             value={newExcerpt}
             onChange={(e) => setNewExcerpt(e.target.value)}
             className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
@@ -404,7 +555,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
             rows={4}
             required
             placeholder={
-              language === 'id'
+              isId
                 ? 'Tulis konten lengkap (dukung paragraf terpisah baris baru)...'
                 : 'Write complete essay or studio announcement...'
             }
@@ -418,11 +569,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
               disabled={publishing}
               className="px-5 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer"
             >
-              {publishing
-                ? 'Publishing...'
-                : language === 'id'
-                  ? 'Terbitkan Sekarang'
-                  : 'Publish Article'}
+              {publishing ? 'Publishing...' : isId ? 'Terbitkan Sekarang' : 'Publish Article'}
             </button>
           </div>
         </form>
@@ -438,15 +585,13 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
           const pendingCount = comments.filter(
             (c) => c.postId === post.id && c.status === 'pending'
           ).length;
+          const postReactions = reactions.filter((r) => r.postId === post.id);
+          const stats = computeRatingStats(post.id);
 
           return (
             <article
               key={post.id}
-              onClick={() => {
-                setErrorMessage('');
-                setStatusMessage('');
-                setActivePost(post);
-              }}
+              onClick={() => openArticle(post)}
               className="group rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden flex flex-col justify-between cursor-pointer hover:border-[var(--accent-primary)] transition-colors"
             >
               <div>
@@ -473,7 +618,9 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
 
               <div className="px-5 py-3.5 border-t border-[var(--border-hairline)] flex items-center justify-between text-xs text-[var(--text-muted)] font-mono-tabular">
                 <span>
-                  {post.authorName} · {post.authorRole}
+                  {stats.total > 0 ? `${stats.average.toFixed(1)} ★ (${stats.total})` : post.authorName}
+                  {' · '}
+                  {postReactions.length} ♥
                 </span>
                 <span className="flex items-center gap-1.5 text-[var(--text-primary)]">
                   <MessageSquare className="w-3.5 h-3.5" />
@@ -490,7 +637,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
         })}
       </div>
 
-      {/* Article Reader & Public Comments Modal */}
+      {/* Article Reader + Reactions + Play-Store Style Rating + Threaded Comments Modal */}
       {activePost && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 overflow-y-auto"
@@ -508,14 +655,14 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
               <button
                 type="button"
                 aria-label="Close article"
-                onClick={() => setActivePost(null)}
+                onClick={closeArticle}
                 className="p-1.5 rounded-lg border border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="max-h-[80vh] overflow-y-auto">
+            <div className="max-h-[82vh] overflow-y-auto">
               <div className="h-64 overflow-hidden border-b border-[var(--border-hairline)]">
                 <ResilientPhoto
                   src={activePost.coverUrl}
@@ -540,11 +687,125 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
                   ))}
                 </div>
 
-                {/* Configurable 3-Mode Public Comments Section */}
+                {/* Reactions Strip */}
+                <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[var(--border-hairline)] pt-5 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(
+                      [
+                        { type: 'like', label: isId ? 'Suka' : 'Like', Icon: Heart },
+                        { type: 'helpful', label: isId ? 'Bermanfaat' : 'Helpful', Icon: ThumbsUp },
+                        { type: 'clap', label: isId ? 'Apresiasi' : 'Appreciate', Icon: Sparkles },
+                      ] as const
+                    ).map(({ type, label, Icon }) => {
+                      const count = reactions.filter(
+                        (r) => r.postId === activePost.id && r.reactionType === type
+                      ).length;
+                      const actorKey = user?.uid || guestClientKeyRef.current;
+                      const mine = reactions.some(
+                        (r) =>
+                          r.postId === activePost.id &&
+                          r.reactionType === type &&
+                          r.actorUid === actorKey
+                      );
+                      return (
+                        <button
+                          key={type}
+                          type="button"
+                          disabled={submittingReaction !== ''}
+                          onClick={() => handleToggleReaction(activePost.id, type)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                            mine
+                              ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/15 text-[var(--text-primary)] font-semibold'
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <Icon className="w-3.5 h-3.5" />
+                          <span>{label}</span>
+                          <span className="font-mono-tabular">{count}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Google Play-Style 5-Star Rating Distribution & Interactive Voter */}
+                {activeStats && (
+                  <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 grid grid-cols-1 sm:grid-cols-12 gap-6 items-center text-xs">
+                    <div className="sm:col-span-4 space-y-1.5 text-center sm:text-left">
+                      <div className="font-mono-tabular text-4xl font-bold text-[var(--text-primary)]">
+                        {activeStats.total > 0 ? activeStats.average.toFixed(1) : '—'}
+                      </div>
+                      <div className="flex items-center justify-center sm:justify-start gap-0.5 text-[var(--accent-primary)]">
+                        {[1, 2, 3, 4, 5].map((star) => (
+                          <Star
+                            key={star}
+                            className={`w-3.5 h-3.5 ${
+                              activeStats.average >= star - 0.3
+                                ? 'fill-current'
+                                : 'opacity-30'
+                            }`}
+                          />
+                        ))}
+                      </div>
+                      <div className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                        {activeStats.total} {isId ? 'penilaian pembaca' : 'reader ratings'}
+                      </div>
+                    </div>
+
+                    <div className="sm:col-span-5 space-y-1.5">
+                      {[5, 4, 3, 2, 1].map((star) => {
+                        const count = activeStats.distribution[star] || 0;
+                        const pct =
+                          activeStats.total > 0
+                            ? Math.round((count / activeStats.total) * 100)
+                            : 0;
+                        return (
+                          <div key={star} className="flex items-center gap-2 font-mono-tabular text-[11px]">
+                            <span className="w-3 text-right text-[var(--text-muted)]">{star}</span>
+                            <div className="flex-1 h-2 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                              <div
+                                className="h-full bg-[var(--accent-primary)] transition-all duration-300"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span className="w-6 text-right text-[var(--text-muted)]">{count}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <div className="sm:col-span-3 space-y-2 border-t sm:border-t-0 sm:border-l border-[var(--border-hairline)] pt-3 sm:pt-0 sm:pl-4">
+                      <div className="font-medium text-[var(--text-primary)]">
+                        {isId ? 'Beri Rating Artikel' : 'Rate this article'}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {[1, 2, 3, 4, 5].map((star) => (
+                          <button
+                            key={star}
+                            type="button"
+                            disabled={submittingRating}
+                            aria-label={`Rate ${star} stars`}
+                            onClick={() => handleSubmitRating(activePost.id, star)}
+                            className={`p-1 rounded border cursor-pointer transition-colors ${
+                              activeStats.myRating >= star
+                                ? 'border-[var(--accent-primary)] text-[var(--accent-primary)]'
+                                : 'border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--accent-primary)]'
+                            }`}
+                          >
+                            <Star className="w-3.5 h-3.5 fill-current" />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Threaded Comments Section (Public + Role Replies) */}
                 <div className="border-t border-[var(--border-hairline)] pt-6 space-y-5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="font-display text-base font-semibold">
-                      {language === 'id' ? 'Diskusi & Komentar Pembaca' : 'Reader Discussion'}
+                      {isId ? 'Diskusi & Balasan Berjenjang' : 'Threaded Discussion'} (
+                      {activePostComments.length})
                     </h3>
                     <span className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
                       Mode: {policyLabel(resolvePostPolicy(activePost))}
@@ -567,7 +828,7 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
                       <div className="flex items-center gap-2 text-[var(--text-primary)]">
                         <Shield className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
                         <span>
-                          {language === 'id'
+                          {isId
                             ? 'Studio ini mewajibkan login Google SSO untuk mengirim komentar publik.'
                             : 'This studio requires Google SSO sign-in before posting public comments.'}
                         </span>
@@ -587,14 +848,14 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
                           <input
                             type="text"
                             required
-                            placeholder={language === 'id' ? 'Nama Anda' : 'Your Name'}
+                            placeholder={isId ? 'Nama Anda' : 'Your Name'}
                             value={guestName}
                             onChange={(e) => setGuestName(e.target.value)}
                             className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
                           />
                           <input
                             type="email"
-                            placeholder={language === 'id' ? 'Email (opsional)' : 'Email (optional)'}
+                            placeholder={isId ? 'Email (opsional)' : 'Email (optional)'}
                             value={guestEmail}
                             onChange={(e) => setGuestEmail(e.target.value)}
                             className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
@@ -607,12 +868,12 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
                           required
                           placeholder={
                             resolvePostPolicy(activePost) === 'approval_required'
-                              ? language === 'id'
+                              ? isId
                                 ? 'Tulis komentar (ditinjau staf sebelum tampil)...'
                                 : 'Write a comment (queued for moderator approval)...'
-                              : language === 'id'
-                                ? 'Tulis komentar Anda...'
-                                : 'Add to the discussion...'
+                              : isId
+                                ? 'Tulis komentar atau pertanyaan Anda...'
+                                : 'Add a comment or question...'
                           }
                           value={commentBody}
                           onChange={(e) => setCommentBody(e.target.value)}
@@ -624,64 +885,155 @@ export const BlogAndNewsSection: React.FC<BlogAndNewsSectionProps> = ({
                           className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer shrink-0"
                         >
                           <Send className="w-3.5 h-3.5" />
-                          <span>{submittingComment ? '...' : language === 'id' ? 'Kirim' : 'Post'}</span>
+                          <span>{submittingComment ? '...' : isId ? 'Kirim' : 'Post'}</span>
                         </button>
                       </div>
                     </form>
                   )}
 
-                  {/* Comment List with Moderator Controls */}
+                  {/* Threaded Comment List */}
                   <div className="divide-y divide-[var(--border-hairline)] border-t border-[var(--border-hairline)]">
-                    {activePostComments.length === 0 ? (
+                    {topLevelComments.length === 0 ? (
                       <p className="py-4 text-xs text-[var(--text-muted)]">
-                        {language === 'id' ? 'Belum ada komentar pada artikel ini.' : 'No comments yet.'}
+                        {isId ? 'Belum ada komentar pada artikel ini.' : 'No comments yet.'}
                       </p>
                     ) : (
-                      activePostComments.map((c) => (
-                        <div key={c.id} className="py-3.5 space-y-1.5 text-xs">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
-                              <strong className="text-[var(--text-primary)]">{c.authorName}</strong> ·{' '}
-                              {c.authorRole} · {new Date(c.createdAt).toLocaleString()}
-                              {c.status !== 'approved' && (
-                                <span
-                                  className={`ml-2 font-semibold uppercase ${
-                                    c.status === 'pending'
-                                      ? 'text-amber-600 dark:text-amber-400'
-                                      : 'text-red-600 dark:text-red-400'
-                                  }`}
-                                >
-                                  [{c.status}]
-                                </span>
-                              )}
+                      topLevelComments.map((c) => {
+                        const replies = getRepliesForComment(c.id);
+                        return (
+                          <div key={c.id} className="py-4 space-y-3 text-xs">
+                            <div className="space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                                  <strong className="text-[var(--text-primary)]">{c.authorName}</strong>
+                                  {' · '}
+                                  <span>{c.authorRole}</span>
+                                  {' · '}
+                                  <span>{new Date(c.createdAt).toLocaleString()}</span>
+                                  {c.status !== 'approved' && (
+                                    <span
+                                      className={`ml-2 font-semibold uppercase ${
+                                        c.status === 'pending'
+                                          ? 'text-amber-600 dark:text-amber-400'
+                                          : 'text-red-600 dark:text-red-400'
+                                      }`}
+                                    >
+                                      [{c.status}]
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-1.5">
+                                  {(resolvePostPolicy(activePost) !== 'sso_required' || Boolean(user)) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setReplyingToId(replyingToId === c.id ? null : c.id);
+                                        setReplyText('');
+                                      }}
+                                      className="flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer whitespace-nowrap shrink-0"
+                                    >
+                                      <CornerDownRight className="w-3 h-3" />
+                                      <span>{isId ? 'Balas' : 'Reply'}</span>
+                                    </button>
+                                  )}
+                                  {caps.canModerateComments && (
+                                    <>
+                                      {c.status !== 'approved' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleModerateComment(c.id, 'approved')}
+                                          className="flex items-center gap-1 px-2 py-1 rounded border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 cursor-pointer"
+                                        >
+                                          <Check className="w-3 h-3" />
+                                          <span>Approve</span>
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteComment(c.id)}
+                                        className="flex items-center gap-1 px-2 py-1 rounded border border-red-500/40 text-red-700 dark:text-red-300 hover:bg-red-500/10 cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                        <span>Delete</span>
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                              <p className="text-sm text-[var(--text-primary)]">{c.content}</p>
                             </div>
 
-                            {caps.canModerateComments && (
-                              <div className="flex items-center gap-1.5">
-                                {c.status !== 'approved' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleModerateComment(c.id, 'approved')}
-                                    className="flex items-center gap-1 px-2 py-1 rounded border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 cursor-pointer"
-                                  >
-                                    <Check className="w-3 h-3" />
-                                    <span>Approve</span>
-                                  </button>
-                                )}
+                            {/* Inline Threaded Reply Input */}
+                            {replyingToId === c.id && (
+                              <form
+                                onSubmit={async (e) => {
+                                  e.preventDefault();
+                                  await submitCommentPayload(replyText, c.id);
+                                }}
+                                className="ml-6 flex gap-2"
+                              >
+                                <input
+                                  type="text"
+                                  required
+                                  autoFocus
+                                  placeholder={
+                                    user
+                                      ? `${user.fullName} (${user.role}) ${isId ? 'membalas...' : 'replying...'}`
+                                      : isId
+                                        ? `Balas komentar ${c.authorName}...`
+                                        : `Reply to ${c.authorName}...`
+                                  }
+                                  value={replyText}
+                                  onChange={(e) => setReplyText(e.target.value)}
+                                  className="flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5"
+                                />
                                 <button
-                                  type="button"
-                                  onClick={() => handleDeleteComment(c.id)}
-                                  className="flex items-center gap-1 px-2 py-1 rounded border border-red-500/40 text-red-700 dark:text-red-300 hover:bg-red-500/10 cursor-pointer"
+                                  type="submit"
+                                  disabled={submittingComment}
+                                  className="px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer whitespace-nowrap shrink-0"
                                 >
-                                  <Trash2 className="w-3 h-3" />
-                                  <span>Delete</span>
+                                  {isId ? 'Kirim Balasan' : 'Post Reply'}
                                 </button>
+                              </form>
+                            )}
+
+                            {/* Indented Child Replies */}
+                            {replies.length > 0 && (
+                              <div className="ml-6 space-y-2.5 pt-1">
+                                {replies.map((rep) => (
+                                  <div
+                                    key={rep.id}
+                                    className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 space-y-1"
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                                      <span>
+                                        <CornerDownRight className="inline w-3 h-3 mr-1" />
+                                        <strong className="text-[var(--text-primary)]">
+                                          {rep.authorName}
+                                        </strong>{' '}
+                                        · {rep.authorRole} · {new Date(rep.createdAt).toLocaleString()}
+                                      </span>
+                                      {caps.canModerateComments && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteComment(rep.id)}
+                                          className="text-red-600 hover:underline cursor-pointer"
+                                        >
+                                          Delete
+                                        </button>
+                                      )}
+                                    </div>
+                                    <p className="text-xs text-[var(--text-primary)] leading-relaxed">
+                                      {rep.content}
+                                    </p>
+                                  </div>
+                                ))}
                               </div>
                             )}
                           </div>
-                          <p className="text-sm text-[var(--text-primary)]">{c.content}</p>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </div>

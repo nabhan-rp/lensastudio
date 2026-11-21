@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import { AuthRequest, optionalAuth, requireAuth } from '../middleware/auth.ts';
 import {
   StrictSqlUnavailableError,
+  addSupportTicketMessage,
   appendAuditLog,
   confirmPaymentAndNotify,
   createBlogComment,
@@ -13,6 +14,8 @@ import {
   createMerchantRecord,
   createPackageItem,
   createPortfolioEntry,
+  createPublicApiKeyRecord,
+  createSupportTicket,
   createTenantDomain,
   deleteBlogComment,
   deleteTenantDomain,
@@ -22,25 +25,33 @@ import {
   getBootstrapData,
   getPaymentAndBookingById,
   getPlatformSettingsRecord,
+  getRawApiKeysList,
+  getRawStorageConfigJson,
   getTenantDomainById,
   getUserByUid,
   listKycSubmissions,
   listPendingQrisPayments,
+  listSupportTickets,
   listTenantDomains,
   listUsers,
   logNotification,
   moderateBlogComment,
+  parseAiFeatureConfig,
   resolveTenantByDomain,
   restoreFullSnapshot,
+  revokePublicApiKeyRecord,
   saveTenantDomainDiagnostics,
+  toggleBlogReaction,
   updateAppEnvironmentMode,
   updateBlogPostStatus,
   updateBookingStatusAndDelivery,
   updateKycSubmissionStatus,
   updatePendingPaymentQris,
   updatePlatformSettings,
+  updateSupportTicketStatus,
   updateUserRole,
   updateUserTwoFactor,
+  upsertBlogRating,
   upsertUserSession,
 } from '../db/repository.ts';
 import { generateDynamicQrisPayload } from '../lib/qris.ts';
@@ -132,13 +143,30 @@ import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from '../lib/totp
 import {
   ChatMode,
   generateMoodboardImage,
+  runGemmaFaqChat,
   runPhotographyChat,
   searchShootVenuesWithMaps,
   SUPPORTED_ASPECT_RATIOS,
   SupportedAspectRatio,
 } from '../lib/gemini-server.ts';
+import {
+  DEMO_ACCOUNT_PRESETS,
+  signDemoSessionToken,
+} from '../lib/demo-session.ts';
+import {
+  buildSecurityAuditReport,
+  listDevTelemetryLogs,
+} from '../lib/dev-diagnostics.ts';
+import {
+  createEncryptedCdnVaultRecord,
+  extractPublicVaultStatus,
+  resolveServerCdnAccessToken,
+  sanitizeStorageConfigJsonForClient,
+} from '../lib/encrypted-vault.ts';
+import { apiV1Router } from './api-v1.ts';
 
 export const apiRouter = express.Router();
+apiRouter.use('/v1', apiV1Router);
 
 function resolveHttpErrorStatus(error: any, defaultStatus = 500): number {
   if (error instanceof StrictSqlUnavailableError || error?.status === 503) return 503;
@@ -313,6 +341,67 @@ apiRouter.post('/auth/session', requireAuth, async (req: AuthRequest, res) => {
   } catch (error: any) {
     console.error('Session sync failed:', error);
     res.status(500).json({ error: error.message || 'Session sync failed' });
+  }
+});
+
+apiRouter.get('/auth/demo-presets', async (_req, res) => {
+  try {
+    const policy = await getActiveEnvironmentPolicy();
+    const available = policy.mode === 'demo' || policy.mode === 'development';
+    res.json({
+      available,
+      mode: policy.mode,
+      presets: available ? DEMO_ACCOUNT_PRESETS : [],
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to read demo presets' });
+  }
+});
+
+apiRouter.post('/auth/demo-login', async (req, res) => {
+  try {
+    const policy = await getActiveEnvironmentPolicy();
+    if (policy.mode !== 'demo' && policy.mode !== 'development') {
+      return res.status(403).json({
+        error: `Demo dummy account login is automatically disabled in ${policy.mode} mode.`,
+      });
+    }
+    const presetKey = String(req.body?.presetKey || '').trim();
+    const preset = DEMO_ACCOUNT_PRESETS.find((p) => p.key === presetKey);
+    if (!preset) {
+      return res.status(400).json({ error: 'Unknown demo account presetKey.' });
+    }
+
+    await upsertUserSession({
+      uid: preset.uid,
+      email: preset.email,
+      fullName: preset.fullName,
+      avatarUrl: '',
+    });
+    const updatedUser = await updateUserRole(
+      preset.uid,
+      preset.role,
+      preset.staffDepartment,
+      preset.assignedMerchantId
+    );
+    const token = signDemoSessionToken(preset);
+
+    await appendAuditLog({
+      actorUid: preset.uid,
+      actorEmail: preset.email,
+      actorRole: preset.role,
+      action: 'DEMO_DUMMY_ACCOUNT_LOGIN',
+      resourceType: 'auth_simulator',
+      resourceId: preset.key,
+      metadata: { envMode: policy.mode, role: preset.role },
+      ipAddress: req.ip,
+    });
+
+    res.json({ token, user: updatedUser, preset });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to start demo session',
+    });
   }
 });
 
@@ -991,9 +1080,29 @@ apiRouter.patch('/settings', requireAuth, async (req: AuthRequest, res) => {
       'storageConfigJson',
       'dbEndpointsJson',
       'paymentConfigJson',
+      'aiConfigJson',
+      'analyticsConfigJson',
+      'templateVisibilityMode',
     ];
     for (const k of keys) {
       if (body[k] !== undefined) allowed[k] = body[k];
+    }
+
+    // Preserve server-side encrypted CDN vault envelope if client submits sanitized storageConfigJson
+    if (typeof allowed.storageConfigJson === 'string') {
+      try {
+        const rawJson = await getRawStorageConfigJson();
+        const existingObj = rawJson ? JSON.parse(rawJson) : {};
+        const incomingObj = JSON.parse(allowed.storageConfigJson);
+        if (existingObj?.googleDriveCdn?.encryptedCdnVault && incomingObj?.googleDriveCdn) {
+          incomingObj.googleDriveCdn.encryptedCdnVault =
+            existingObj.googleDriveCdn.encryptedCdnVault;
+          incomingObj.googleDriveCdn.cdnAuthMeta = existingObj.googleDriveCdn.cdnAuthMeta;
+        }
+        allowed.storageConfigJson = JSON.stringify(incomingObj);
+      } catch {
+        // leave as provided if invalid json
+      }
     }
 
     const updated = await updatePlatformSettings(allowed);
@@ -1007,7 +1116,12 @@ apiRouter.patch('/settings', requireAuth, async (req: AuthRequest, res) => {
       metadata: { updatedKeys: Object.keys(allowed) },
       ipAddress: req.ip,
     });
-    res.json({ settings: updated });
+    res.json({
+      settings: {
+        ...updated,
+        storageConfigJson: sanitizeStorageConfigJsonForClient(updated.storageConfigJson),
+      },
+    });
   } catch (error: any) {
     res.status(resolveHttpErrorStatus(error)).json({
       error: error.message || 'Failed to update settings',
@@ -1089,8 +1203,75 @@ apiRouter.get('/reports/monthly', optionalAuth, async (req, res) => {
   }
 });
 
+async function resolveEffectiveAiGuard(merchantId?: number | null) {
+  const settings = await getPlatformSettingsRecord();
+  return parseAiFeatureConfig(settings.aiConfigJson, merchantId);
+}
+
+apiRouter.patch('/governance/ai', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps) => caps.canManageBusinessSettings,
+      'Updating AI feature availability requires Super Admin or Business Owner Admin.'
+    );
+    const settings = await getPlatformSettingsRecord();
+    const current = parseAiFeatureConfig(settings.aiConfigJson);
+    const body = req.body || {};
+    const next = {
+      ...current,
+      tenantOverrides: { ...(current.tenantOverrides || {}) },
+    };
+    if (typeof body.globalAiEnabled === 'boolean') next.globalAiEnabled = body.globalAiEnabled;
+    if (typeof body.conciergeEnabled === 'boolean') next.conciergeEnabled = body.conciergeEnabled;
+    if (typeof body.moodboardEnabled === 'boolean') next.moodboardEnabled = body.moodboardEnabled;
+    if (typeof body.gemmaFaqBotEnabled === 'boolean') next.gemmaFaqBotEnabled = body.gemmaFaqBotEnabled;
+    if (typeof body.venueAiEnabled === 'boolean') next.venueAiEnabled = body.venueAiEnabled;
+
+    if (body.merchantId !== undefined) {
+      const midKey = String(body.merchantId);
+      if (body.tenantAiEnabled === null || body.tenantAiEnabled === 'inherit') {
+        delete next.tenantOverrides![midKey];
+      } else if (typeof body.tenantAiEnabled === 'boolean') {
+        next.tenantOverrides![midKey] = body.tenantAiEnabled;
+      }
+    }
+
+    await updatePlatformSettings({
+      aiConfigJson: JSON.stringify(next),
+      updatedBy: req.user!.email || req.user!.uid,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'AI_FEATURE_GOVERNANCE_UPDATED',
+      resourceType: 'governance',
+      resourceId: 'ai_features',
+      metadata: next as unknown as Record<string, unknown>,
+      ipAddress: req.ip,
+    });
+
+    res.json({ aiConfig: next });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to update AI governance settings',
+    });
+  }
+});
+
 apiRouter.post('/ai/chat', async (req, res) => {
   try {
+    const merchantId = req.body?.merchantId ? Number(req.body.merchantId) : null;
+    const aiCfg = await resolveEffectiveAiGuard(merchantId);
+    if (!aiCfg.globalAiEnabled || !aiCfg.conciergeEnabled) {
+      return res.status(403).json({
+        error: 'AI Concierge feature is currently disabled by administrator.',
+        aiDisabled: true,
+      });
+    }
+
     const message = String(req.body?.message || '');
     if (!message.trim()) return res.status(400).json({ error: 'Message is required' });
 
@@ -1122,6 +1303,15 @@ apiRouter.post('/ai/chat', async (req, res) => {
 
 apiRouter.post('/ai/venue-search', async (req, res) => {
   try {
+    const merchantId = req.body?.merchantId ? Number(req.body.merchantId) : null;
+    const aiCfg = await resolveEffectiveAiGuard(merchantId);
+    if (!aiCfg.globalAiEnabled || !aiCfg.venueAiEnabled) {
+      return res.status(403).json({
+        error: 'AI Venue Scout is currently disabled by administrator.',
+        aiDisabled: true,
+      });
+    }
+
     const query = String(req.body?.query || '');
     if (!query.trim()) return res.status(400).json({ error: 'Query is required' });
     const result = await searchShootVenuesWithMaps({
@@ -1139,6 +1329,15 @@ apiRouter.post('/ai/venue-search', async (req, res) => {
 
 apiRouter.post('/ai/moodboard', async (req, res) => {
   try {
+    const merchantId = req.body?.merchantId ? Number(req.body.merchantId) : null;
+    const aiCfg = await resolveEffectiveAiGuard(merchantId);
+    if (!aiCfg.globalAiEnabled || !aiCfg.moodboardEnabled) {
+      return res.status(403).json({
+        error: 'AI Moodboard Generator is currently disabled by administrator.',
+        aiDisabled: true,
+      });
+    }
+
     const prompt = String(req.body?.prompt || '');
     if (!prompt.trim()) return res.status(400).json({ error: 'Prompt is required' });
     const aspectRatio = SUPPORTED_ASPECT_RATIOS.includes(req.body?.aspectRatio)
@@ -1165,6 +1364,45 @@ apiRouter.post('/ai/moodboard', async (req, res) => {
   }
 });
 
+apiRouter.post('/ai/gemma-faq', async (req, res) => {
+  try {
+    const merchantId = req.body?.merchantId ? Number(req.body.merchantId) : null;
+    const aiCfg = await resolveEffectiveAiGuard(merchantId);
+    if (!aiCfg.globalAiEnabled || !aiCfg.gemmaFaqBotEnabled) {
+      return res.status(403).json({
+        error: 'Gemma 4 FAQ Assistant is currently disabled by administrator.',
+        aiDisabled: true,
+      });
+    }
+
+    const question = String(req.body?.question || '').trim();
+    if (!question) return res.status(400).json({ error: 'Question is required' });
+
+    const bootstrap = await getBootstrapData();
+    const studioSummary = bootstrap.merchants
+      .slice(0, 5)
+      .map((m) => `${m.studioName} (${m.city})`)
+      .join('; ');
+    const pkgSummary = bootstrap.packages
+      .slice(0, 6)
+      .map((p) => `${p.title} - IDR ${p.priceIdr.toLocaleString('id-ID')} (${p.durationMinutes}m)`)
+      .join('; ');
+
+    const result = await runGemmaFaqChat({
+      question,
+      history: Array.isArray(req.body?.history) ? req.body.history.slice(-8) : [],
+      language: req.body?.language === 'en' ? 'en' : 'id',
+      detailed: Boolean(req.body?.detailed),
+      studioContext: `Studios: ${studioSummary}. Popular Packages: ${pkgSummary}. Support URL: /support`,
+    });
+
+    res.json(result);
+  } catch (error: any) {
+    console.error('Gemma 4 FAQ error:', error);
+    res.status(500).json({ error: error?.message || 'Gemma 4 FAQ Assistant failed' });
+  }
+});
+
 // ==================== SEPARATED GOOGLE DRIVE BACKUP & CDN ROUTES ====================
 
 function extractWorkspaceToken(req: express.Request): string | null {
@@ -1175,12 +1413,166 @@ function extractWorkspaceToken(req: express.Request): string | null {
   return null;
 }
 
+async function resolveDriveAccessToken(
+  req: express.Request,
+  preferServerCdnVault = true
+): Promise<string | null> {
+  const headerToken = extractWorkspaceToken(req);
+  if (preferServerCdnVault) {
+    const rawStorageJson = await getRawStorageConfigJson();
+    const resolved = await resolveServerCdnAccessToken(rawStorageJson);
+    if (resolved.accessToken) {
+      if (resolved.refreshedEnvelope) {
+        try {
+          const parsed = JSON.parse(rawStorageJson);
+          parsed.googleDriveCdn = {
+            ...(parsed.googleDriveCdn || {}),
+            encryptedCdnVault: resolved.refreshedEnvelope,
+            cdnAuthMeta: resolved.publicMeta || parsed.googleDriveCdn?.cdnAuthMeta,
+          };
+          await updatePlatformSettings({
+            storageConfigJson: JSON.stringify(parsed),
+            updatedBy: 'cdn-vault-auto-refresh',
+          });
+        } catch {
+          // Non-fatal
+        }
+      }
+      return resolved.accessToken;
+    }
+  }
+  return headerToken;
+}
+
+apiRouter.get('/drive/cdn-auth', requireAuth, async (_req, res) => {
+  try {
+    const rawStorageJson = await getRawStorageConfigJson();
+    res.json({ status: extractPublicVaultStatus(rawStorageJson) });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to inspect CDN vault status' });
+  }
+});
+
+apiRouter.post('/drive/cdn-auth', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const body = req.body || {};
+    const authMode = body.authMode;
+    if (
+      authMode !== 'service_account' &&
+      authMode !== 'oauth_refresh_token' &&
+      authMode !== 'isolated_oauth_token'
+    ) {
+      return res.status(400).json({
+        error: 'authMode must be service_account, oauth_refresh_token, or isolated_oauth_token',
+      });
+    }
+
+    const vault = createEncryptedCdnVaultRecord({
+      authMode,
+      linkedCdnEmail: String(body.linkedCdnEmail || '').trim(),
+      serviceAccountJson: body.serviceAccountJson ? String(body.serviceAccountJson) : undefined,
+      clientId: body.clientId ? String(body.clientId) : undefined,
+      clientSecret: body.clientSecret ? String(body.clientSecret) : undefined,
+      refreshToken: body.refreshToken ? String(body.refreshToken) : undefined,
+      accessToken: body.accessToken ? String(body.accessToken) : undefined,
+      expiresInSeconds: body.expiresInSeconds ? Number(body.expiresInSeconds) : undefined,
+    });
+
+    const rawStorageJson = await getRawStorageConfigJson();
+    const parsed = rawStorageJson ? JSON.parse(rawStorageJson) : {};
+    parsed.googleDriveCdn = {
+      ...(parsed.googleDriveCdn || {}),
+      enabled: true,
+      encryptedCdnVault: vault.encryptedCdnVault,
+      cdnAuthMeta: vault.cdnAuthMeta,
+    };
+
+    await updatePlatformSettings({
+      storageConfigJson: JSON.stringify(parsed),
+      updatedBy: req.user!.email || req.user!.uid,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'DRIVE_CDN_VAULT_LINKED',
+      resourceType: 'google_drive_cdn_vault',
+      resourceId: vault.cdnAuthMeta.linkedCdnEmail,
+      metadata: {
+        authMode: vault.cdnAuthMeta.authMode,
+        isPersistent: vault.cdnAuthMeta.isPersistent,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.json({ status: vault.cdnAuthMeta });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error, 400)).json({
+      error: error?.message || 'Failed to save encrypted CDN credentials',
+    });
+  }
+});
+
+apiRouter.delete('/drive/cdn-auth', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const rawStorageJson = await getRawStorageConfigJson();
+    const parsed = rawStorageJson ? JSON.parse(rawStorageJson) : {};
+    if (parsed.googleDriveCdn) {
+      delete parsed.googleDriveCdn.encryptedCdnVault;
+      parsed.googleDriveCdn.cdnAuthMeta = {
+        linked: false,
+        authMode: 'none',
+        linkedCdnEmail: '',
+        linkedAt: '',
+        isPersistent: false,
+      };
+    }
+
+    await updatePlatformSettings({
+      storageConfigJson: JSON.stringify(parsed),
+      updatedBy: req.user!.email || req.user!.uid,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'DRIVE_CDN_VAULT_UNLINKED',
+      resourceType: 'google_drive_cdn_vault',
+      resourceId: 'unlinked',
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      status: {
+        linked: false,
+        authMode: 'none',
+        linkedCdnEmail: '',
+        linkedAt: '',
+        isPersistent: false,
+      },
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to unlink Drive CDN account',
+    });
+  }
+});
+
 apiRouter.get('/drive/config', optionalAuth, async (_req, res) => {
   try {
+    const rawStorageJson = await getRawStorageConfigJson();
     const config = await getDriveStorageConfig();
+    const { encryptedCdnVault: _omit, ...safeCdn } = config.googleDriveCdn as any;
     res.json({
       googleDriveBackup: config.googleDriveBackup,
-      googleDriveCdn: config.googleDriveCdn,
+      googleDriveCdn: {
+        ...safeCdn,
+        cdnAuthMeta: extractPublicVaultStatus(rawStorageJson),
+      },
     });
   } catch (error: any) {
     res.status(500).json({ error: error?.message || 'Failed to read Google Drive configuration' });
@@ -1190,6 +1582,13 @@ apiRouter.get('/drive/config', optionalAuth, async (_req, res) => {
 apiRouter.patch('/drive/config', requireAuth, async (req: AuthRequest, res) => {
   try {
     await assertAdminIfStrict(req);
+    const rawStorageJson = await getRawStorageConfigJson();
+    let rawObj: Record<string, any> = {};
+    try {
+      rawObj = rawStorageJson ? JSON.parse(rawStorageJson) : {};
+    } catch {
+      rawObj = {};
+    }
     const current = await getDriveStorageConfig();
     const body = req.body || {};
 
@@ -1205,9 +1604,16 @@ apiRouter.patch('/drive/config', requireAuth, async (req: AuthRequest, res) => {
       : 'open_mydrive';
     nextBackup.appManagedOnly = true;
 
+    const { encryptedCdnVault: _ignoreClientVault, ...incomingCdn } = body.googleDriveCdn || {};
     const nextCdn = {
       ...current.googleDriveCdn,
-      ...(body.googleDriveCdn || {}),
+      ...incomingCdn,
+      ...(rawObj?.googleDriveCdn?.encryptedCdnVault
+        ? {
+            encryptedCdnVault: rawObj.googleDriveCdn.encryptedCdnVault,
+            cdnAuthMeta: rawObj.googleDriveCdn.cdnAuthMeta,
+          }
+        : {}),
     };
 
     const nextStorage = {
@@ -1237,9 +1643,13 @@ apiRouter.patch('/drive/config', requireAuth, async (req: AuthRequest, res) => {
       ipAddress: req.ip,
     });
 
+    const { encryptedCdnVault: _omit, ...safeCdn } = nextCdn as any;
     res.json({
       googleDriveBackup: nextBackup,
-      googleDriveCdn: nextCdn,
+      googleDriveCdn: {
+        ...safeCdn,
+        cdnAuthMeta: extractPublicVaultStatus(JSON.stringify(nextStorage)),
+      },
     });
   } catch (error: any) {
     res.status(resolveHttpErrorStatus(error)).json({
@@ -1250,10 +1660,10 @@ apiRouter.patch('/drive/config', requireAuth, async (req: AuthRequest, res) => {
 
 apiRouter.get('/drive/backup/files', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const workspaceToken = extractWorkspaceToken(req);
+    const workspaceToken = await resolveDriveAccessToken(req, true);
     if (!workspaceToken) {
       return res.status(401).json({
-        error: 'Google Workspace access token required. Please sign in with Google SSO.',
+        error: 'Google Drive token required. Link your Google Drive CDN Vault or sign in with Google.',
       });
     }
     const result = await listDriveBackups(workspaceToken);
@@ -1266,10 +1676,10 @@ apiRouter.get('/drive/backup/files', requireAuth, async (req: AuthRequest, res) 
 
 apiRouter.post('/drive/backup', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const workspaceToken = extractWorkspaceToken(req);
+    const workspaceToken = await resolveDriveAccessToken(req, true);
     if (!workspaceToken) {
       return res.status(401).json({
-        error: 'Google Workspace access token required. Please sign in with Google SSO.',
+        error: 'Google Drive token required. Link your Google Drive CDN Vault or sign in with Google.',
       });
     }
 
@@ -1304,9 +1714,9 @@ apiRouter.post('/drive/backup', requireAuth, async (req: AuthRequest, res) => {
 
 apiRouter.get('/drive/backup/:fileId/download', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const workspaceToken = extractWorkspaceToken(req);
+    const workspaceToken = await resolveDriveAccessToken(req, true);
     if (!workspaceToken) {
-      return res.status(401).json({ error: 'Google Workspace access token required.' });
+      return res.status(401).json({ error: 'Google Drive access token required.' });
     }
     const { meta, snapshot } = await fetchDriveBackupSnapshotJson(
       workspaceToken,
@@ -1321,9 +1731,9 @@ apiRouter.get('/drive/backup/:fileId/download', requireAuth, async (req: AuthReq
 apiRouter.post('/drive/backup/:fileId/restore', requireAuth, async (req: AuthRequest, res) => {
   try {
     await assertAdminIfStrict(req);
-    const workspaceToken = extractWorkspaceToken(req);
+    const workspaceToken = await resolveDriveAccessToken(req, true);
     if (!workspaceToken) {
-      return res.status(401).json({ error: 'Google Workspace access token required.' });
+      return res.status(401).json({ error: 'Google Drive access token required.' });
     }
     const fileId = String(req.params.fileId);
     const { meta, snapshot } = await fetchDriveBackupSnapshotJson(workspaceToken, fileId);
@@ -1350,9 +1760,9 @@ apiRouter.post('/drive/backup/:fileId/restore', requireAuth, async (req: AuthReq
 
 apiRouter.delete('/drive/backup/:fileId', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const workspaceToken = extractWorkspaceToken(req);
+    const workspaceToken = await resolveDriveAccessToken(req, true);
     if (!workspaceToken) {
-      return res.status(401).json({ error: 'Google Workspace access token required.' });
+      return res.status(401).json({ error: 'Google Drive access token required.' });
     }
     const result = await deleteDriveAppFile(workspaceToken, String(req.params.fileId));
     await appendAuditLog({
@@ -1373,10 +1783,10 @@ apiRouter.delete('/drive/backup/:fileId', requireAuth, async (req: AuthRequest, 
 
 apiRouter.get('/drive/cdn/files', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const workspaceToken = extractWorkspaceToken(req);
+    const workspaceToken = await resolveDriveAccessToken(req, true);
     if (!workspaceToken) {
       return res.status(401).json({
-        error: 'Google Workspace access token required. Please sign in with Google SSO.',
+        error: 'Google Drive CDN account not linked yet. Connect Service Account / Refresh Token or isolated CDN Google account.',
       });
     }
     const result = await listDriveCdnFiles(workspaceToken);
@@ -1389,10 +1799,10 @@ apiRouter.get('/drive/cdn/files', requireAuth, async (req: AuthRequest, res) => 
 
 apiRouter.post('/drive/cdn/upload', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const workspaceToken = extractWorkspaceToken(req);
+    const workspaceToken = await resolveDriveAccessToken(req, true);
     if (!workspaceToken) {
       return res.status(401).json({
-        error: 'Google Workspace access token required. Please sign in with Google SSO.',
+        error: 'Google Drive CDN account not linked yet. Connect Service Account / Refresh Token or isolated CDN Google account.',
       });
     }
 
@@ -1439,9 +1849,9 @@ apiRouter.post('/drive/cdn/upload', requireAuth, async (req: AuthRequest, res) =
 
 apiRouter.delete('/drive/cdn/files/:fileId', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const workspaceToken = extractWorkspaceToken(req);
+    const workspaceToken = await resolveDriveAccessToken(req, true);
     if (!workspaceToken) {
-      return res.status(401).json({ error: 'Google Workspace access token required.' });
+      return res.status(401).json({ error: 'Google Drive CDN token required.' });
     }
     const result = await deleteDriveAppFile(workspaceToken, String(req.params.fileId));
     await appendAuditLog({
@@ -1751,8 +2161,11 @@ apiRouter.post('/blog/posts/:id/comments', optionalAuth, async (req: AuthRequest
     const authorRole = actorUser?.role || 'public';
 
     const status = policy === 'approval_required' ? 'pending' : 'approved';
+    const parentId =
+      req.body?.parentId && Number(req.body.parentId) > 0 ? Number(req.body.parentId) : null;
     const comment = await createBlogComment({
       postId,
+      parentId,
       authorUid: req.user?.uid || `guest-${Date.now()}`,
       authorName,
       authorEmail,
@@ -1765,6 +2178,61 @@ apiRouter.post('/blog/posts/:id/comments', optionalAuth, async (req: AuthRequest
   } catch (error: any) {
     res.status(resolveHttpErrorStatus(error)).json({
       error: error?.message || 'Failed to post comment',
+    });
+  }
+});
+
+apiRouter.post('/blog/posts/:id/react', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    const postId = Number(req.params.id);
+    const post = await getBlogPostById(postId);
+    if (!post) return res.status(404).json({ error: 'Blog post not found' });
+
+    const reactionType = ['like', 'helpful', 'clap'].includes(req.body?.reactionType)
+      ? (req.body.reactionType as 'like' | 'helpful' | 'clap')
+      : 'like';
+    const actorUid =
+      req.user?.uid ||
+      String(req.body?.clientKey || '').trim() ||
+      `guest-${String(req.ip || 'anon')}`;
+
+    const result = await toggleBlogReaction({ postId, actorUid, reactionType });
+    res.json(result);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to toggle article reaction',
+    });
+  }
+});
+
+apiRouter.post('/blog/posts/:id/rate', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    const postId = Number(req.params.id);
+    const post = await getBlogPostById(postId);
+    if (!post) return res.status(404).json({ error: 'Blog post not found' });
+
+    const ratingNum = Number(req.body?.rating || 0);
+    if (!Number.isFinite(ratingNum) || ratingNum < 1 || ratingNum > 5) {
+      return res.status(400).json({ error: 'Rating must be between 1 and 5 stars.' });
+    }
+    const actorUser = req.user ? await getUserByUid(req.user.uid) : null;
+    const actorUid =
+      req.user?.uid ||
+      String(req.body?.clientKey || '').trim() ||
+      `guest-${String(req.ip || 'anon')}`;
+    const actorName =
+      actorUser?.fullName || req.user?.name || String(req.body?.actorName || 'Public Reader');
+
+    const rating = await upsertBlogRating({
+      postId,
+      actorUid,
+      actorName,
+      rating: ratingNum,
+    });
+    res.json({ rating });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to submit article rating',
     });
   }
 });
@@ -3052,5 +3520,258 @@ apiRouter.get('/accounting/export-bulk', requireAuth, async (req: AuthRequest, r
     });
   }
 });
+
+// ==================== SUPPORT TICKETS CENTER ====================
+
+apiRouter.get('/tickets', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    if (!req.user) {
+      const code = String(req.query.ticketCode || '').trim();
+      const all = await listSupportTickets();
+      const visible = code
+        ? all.filter((t) => t.ticketCode.toLowerCase() === code.toLowerCase())
+        : all.slice(0, 5);
+      return res.json({ tickets: visible });
+    }
+    const actor = await getActorWithCapabilities(req);
+    const canSeeAll =
+      actor.role === 'super_admin' ||
+      actor.role === 'admin' ||
+      actor.role === 'merchant' ||
+      actor.role === 'photographer' ||
+      actor.role === 'staff';
+    const tickets = await listSupportTickets(canSeeAll ? undefined : req.user.uid);
+    res.json({ tickets });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to load support tickets',
+    });
+  }
+});
+
+apiRouter.post('/tickets', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    const body = req.body || {};
+    const subject = String(body.subject || '').trim();
+    const initialMessage = String(body.message || '').trim();
+    const requesterEmail = String(body.requesterEmail || req.user?.email || '').trim();
+    if (!subject || !initialMessage || !requesterEmail) {
+      return res.status(400).json({
+        error: 'Subject, initial message, and requester email are required.',
+      });
+    }
+    const actorUser = req.user ? await getUserByUid(req.user.uid) : null;
+    const validCategories = ['booking', 'payment_qris', 'domain_ssl', 'cdn_drive', 'technical', 'general'];
+    const validPriorities = ['low', 'normal', 'high', 'urgent'];
+
+    const ticket = await createSupportTicket({
+      merchantId: body.merchantId ? Number(body.merchantId) : null,
+      bookingCode: String(body.bookingCode || '').trim(),
+      requesterUid: req.user?.uid || `guest-${Date.now()}`,
+      requesterName:
+        actorUser?.fullName || req.user?.name || String(body.requesterName || 'Customer'),
+      requesterEmail,
+      subject,
+      category: (validCategories.includes(body.category) ? body.category : 'general') as any,
+      priority: (validPriorities.includes(body.priority) ? body.priority : 'normal') as any,
+      initialMessage,
+      senderRole: actorUser?.role || 'customer',
+    });
+
+    await appendAuditLog({
+      actorUid: req.user?.uid || 'guest',
+      actorEmail: requesterEmail,
+      actorRole: actorUser?.role || 'customer',
+      action: 'SUPPORT_TICKET_CREATED',
+      resourceType: 'support_ticket',
+      resourceId: ticket.ticketCode,
+      metadata: { category: ticket.category, priority: ticket.priority },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ ticket });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to submit support ticket',
+    });
+  }
+});
+
+apiRouter.post('/tickets/:id/messages', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    const ticketId = Number(req.params.id);
+    const message = String(req.body?.message || '').trim();
+    if (!ticketId || !message) {
+      return res.status(400).json({ error: 'Valid ticketId and non-empty message required.' });
+    }
+    const actorUser = req.user ? await getUserByUid(req.user.uid) : null;
+    const added = await addSupportTicketMessage({
+      ticketId,
+      senderUid: req.user?.uid || `guest-${Date.now()}`,
+      senderName:
+        actorUser?.fullName || req.user?.name || String(req.body?.senderName || 'Guest User'),
+      senderRole: actorUser?.role || 'customer',
+      message,
+    });
+    if (!added) return res.status(404).json({ error: 'Support ticket not found.' });
+    res.status(201).json({ message: added });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to append ticket message',
+    });
+  }
+});
+
+apiRouter.patch('/tickets/:id/status', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await assertCapability(
+      req,
+      (caps, role) =>
+        caps.canManageBusinessSettings ||
+        caps.canOperateBookings ||
+        role === 'staff' ||
+        role === 'merchant',
+      'Updating ticket status requires Admin, Merchant, or Support Staff.'
+    );
+    const ticketId = Number(req.params.id);
+    const nextStatus = ['open', 'in_progress', 'resolved', 'closed'].includes(req.body?.status)
+      ? (req.body.status as any)
+      : 'in_progress';
+    const updated = await updateSupportTicketStatus(ticketId, nextStatus);
+    if (!updated) return res.status(404).json({ error: 'Support ticket not found.' });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || actor.role,
+      actorRole: actor.role,
+      action: 'SUPPORT_TICKET_STATUS_UPDATED',
+      resourceType: 'support_ticket',
+      resourceId: updated.ticketCode,
+      metadata: { status: nextStatus },
+      ipAddress: req.ip,
+    });
+
+    res.json({ ticket: updated });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to update ticket status',
+    });
+  }
+});
+
+// ==================== PUBLIC REST API v1 KEYS ADMIN ====================
+
+apiRouter.get('/api-keys', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const keys = await getRawApiKeysList();
+    res.json({ keys: keys.map((k) => ({ ...k, keyHash: '' })) });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to load public API keys',
+    });
+  }
+});
+
+apiRouter.post('/api-keys', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const label = String(req.body?.label || '').trim();
+    const scopes = Array.isArray(req.body?.scopes)
+      ? req.body.scopes.map((s: any) => String(s))
+      : ['read:studios', 'read:packages', 'read:portfolio', 'read:blog'];
+
+    const created = await createPublicApiKeyRecord({
+      label: label || 'Storefront Read-Only Key',
+      scopes,
+      createdBy: req.user!.email || req.user!.uid,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'PUBLIC_API_KEY_CREATED',
+      resourceType: 'api_key',
+      resourceId: created.record.id,
+      metadata: { label: created.record.label, scopes: created.record.scopes },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ key: created.record, rawSecretKey: created.rawSecretKey });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to create public API key',
+    });
+  }
+});
+
+apiRouter.delete('/api-keys/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const revoked = await revokePublicApiKeyRecord(
+      String(req.params.id),
+      req.user!.email || req.user!.uid
+    );
+    if (!revoked) return res.status(404).json({ error: 'API key not found.' });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'PUBLIC_API_KEY_REVOKED',
+      resourceType: 'api_key',
+      resourceId: revoked.id,
+      ipAddress: req.ip,
+    });
+
+    res.json({ key: revoked });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to revoke API key',
+    });
+  }
+});
+
+// ==================== DEVELOPER MODE TELEMETRY & SECURITY AUDIT ====================
+
+apiRouter.get('/dev/diagnostics', requireAuth, async (_req, res) => {
+  try {
+    const policy = await getActiveEnvironmentPolicy();
+    if (policy.mode !== 'development') {
+      return res.status(403).json({
+        error: `Developer Mode telemetry & security inspector is locked in ${policy.mode} mode. Switch APP_ENV to development to inspect.`,
+      });
+    }
+    const rawStorageJson = await getRawStorageConfigJson();
+    const cdnVault = extractPublicVaultStatus(rawStorageJson);
+    const apiKeys = await getRawApiKeysList();
+    const checks = buildSecurityAuditReport({
+      envMode: policy.mode,
+      dbDriver: policy.dbDriverActive,
+      hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+      hasCustomVaultSecret: Boolean(process.env.DRIVE_VAULT_SECRET),
+      cdnVaultPersistent: Boolean(cdnVault.isPersistent),
+      strictRbacEnforced: policy.enforceStrictAdminRbac,
+      activeApiKeysCount: apiKeys.filter((k) => !k.revoked).length,
+    });
+
+    res.json({
+      mode: policy.mode,
+      nodeVersion: process.version,
+      uptimeSeconds: Math.round(process.uptime()),
+      memoryUsageMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+      policy,
+      cdnVault,
+      securityChecks: checks,
+      requestLogs: listDevTelemetryLogs(),
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to gather developer diagnostics',
+    });
+  }
+});
+
 
 

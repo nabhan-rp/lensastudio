@@ -1,12 +1,14 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   auditLogs,
   blogComments,
   blogPosts,
+  blogRatings,
+  blogReactions,
   bookings,
   domainErrorLogs,
   kycSubmissions,
@@ -17,7 +19,9 @@ import {
   platformSettings,
   portfolioItems,
   reviews,
+  supportTickets,
   tenantDomains,
+  ticketMessages,
   users,
 } from './schema.ts';
 import { INITIAL_SEED } from './seed-data.ts';
@@ -28,12 +32,24 @@ import {
   normalizeAppEnv,
   resolveEnvironmentPolicy,
 } from '../lib/env-policy.ts';
+import {
+  extractPublicVaultStatus,
+  sanitizeStorageConfigJsonForClient,
+} from '../lib/encrypted-vault.ts';
 import type {
+  AiFeatureConfig,
   AppEnvironmentMode,
+  BlogReactionType,
   EnvironmentPolicy,
   KycProviderId,
+  PublicApiKeyRecord,
   ResolvedTenantContext,
   StaffDepartment,
+  SupportTicketCategory,
+  SupportTicketPriority,
+  SupportTicketStatus,
+  TemplateAutoHideSummary,
+  TemplateVisibilityMode,
   UserRole,
 } from '../types/platform.ts';
 
@@ -84,7 +100,15 @@ interface FallbackStore {
   tenantDomains: typeof INITIAL_SEED.tenantDomains;
   domainErrorLogs: typeof INITIAL_SEED.domainErrorLogs;
   blogPosts: Array<Omit<(typeof INITIAL_SEED.blogPosts)[number], 'merchantId'> & { merchantId: number | null }>;
-  blogComments: typeof INITIAL_SEED.blogComments;
+  blogComments: Array<
+    Omit<(typeof INITIAL_SEED.blogComments)[number], 'parentId'> & { parentId: number | null }
+  >;
+  blogReactions: typeof INITIAL_SEED.blogReactions;
+  blogRatings: typeof INITIAL_SEED.blogRatings;
+  supportTickets: Array<
+    Omit<(typeof INITIAL_SEED.supportTickets)[number], 'merchantId'> & { merchantId: number | null }
+  >;
+  ticketMessages: typeof INITIAL_SEED.ticketMessages;
   kycSubmissions: Array<Omit<(typeof INITIAL_SEED.kycSubmissions)[number], 'merchantId'> & { merchantId: number | null }>;
 }
 
@@ -157,6 +181,16 @@ function loadFallbackStore(allowSeed = true): FallbackStore {
             raw.platformSettings?.blogConfigJson || INITIAL_SEED.platformSettings.blogConfigJson,
           paymentConfigJson:
             raw.platformSettings?.paymentConfigJson || INITIAL_SEED.platformSettings.paymentConfigJson,
+          aiConfigJson:
+            raw.platformSettings?.aiConfigJson || INITIAL_SEED.platformSettings.aiConfigJson,
+          analyticsConfigJson:
+            raw.platformSettings?.analyticsConfigJson ||
+            INITIAL_SEED.platformSettings.analyticsConfigJson,
+          apiKeysJson:
+            raw.platformSettings?.apiKeysJson || INITIAL_SEED.platformSettings.apiKeysJson,
+          templateVisibilityMode:
+            raw.platformSettings?.templateVisibilityMode ||
+            INITIAL_SEED.platformSettings.templateVisibilityMode,
         },
         auditLogs: raw.auditLogs ?? (allowSeed ? structuredClone(INITIAL_SEED.auditLogs) : []),
         tenantDomains:
@@ -164,8 +198,19 @@ function loadFallbackStore(allowSeed = true): FallbackStore {
         domainErrorLogs:
           raw.domainErrorLogs ?? (allowSeed ? structuredClone(INITIAL_SEED.domainErrorLogs) : []),
         blogPosts: raw.blogPosts ?? (allowSeed ? structuredClone(INITIAL_SEED.blogPosts) : []),
-        blogComments:
-          raw.blogComments ?? (allowSeed ? structuredClone(INITIAL_SEED.blogComments) : []),
+        blogComments: Array.isArray(raw.blogComments)
+          ? raw.blogComments.map((c) => ({ ...c, parentId: c.parentId ?? null }))
+          : allowSeed
+            ? structuredClone(INITIAL_SEED.blogComments)
+            : [],
+        blogReactions:
+          raw.blogReactions ?? (allowSeed ? structuredClone(INITIAL_SEED.blogReactions) : []),
+        blogRatings:
+          raw.blogRatings ?? (allowSeed ? structuredClone(INITIAL_SEED.blogRatings) : []),
+        supportTickets:
+          raw.supportTickets ?? (allowSeed ? structuredClone(INITIAL_SEED.supportTickets) : []),
+        ticketMessages:
+          raw.ticketMessages ?? (allowSeed ? structuredClone(INITIAL_SEED.ticketMessages) : []),
         kycSubmissions:
           raw.kycSubmissions ?? (allowSeed ? structuredClone(INITIAL_SEED.kycSubmissions) : []),
       };
@@ -173,7 +218,15 @@ function loadFallbackStore(allowSeed = true): FallbackStore {
         hydrated.users = structuredClone(INITIAL_SEED.demoCrewUsers);
         migrated = true;
       }
-      if (!raw.tenantDomains || !raw.blogPosts || !raw.kycSubmissions) {
+      if (
+        !raw.tenantDomains ||
+        !raw.blogPosts ||
+        !raw.kycSubmissions ||
+        !raw.blogReactions ||
+        !raw.blogRatings ||
+        !raw.supportTickets ||
+        !raw.ticketMessages
+      ) {
         migrated = true;
       }
       memoryStore = hydrated;
@@ -201,6 +254,10 @@ function loadFallbackStore(allowSeed = true): FallbackStore {
         domainErrorLogs: structuredClone(INITIAL_SEED.domainErrorLogs),
         blogPosts: structuredClone(INITIAL_SEED.blogPosts),
         blogComments: structuredClone(INITIAL_SEED.blogComments),
+        blogReactions: structuredClone(INITIAL_SEED.blogReactions),
+        blogRatings: structuredClone(INITIAL_SEED.blogRatings),
+        supportTickets: structuredClone(INITIAL_SEED.supportTickets),
+        ticketMessages: structuredClone(INITIAL_SEED.ticketMessages),
         kycSubmissions: structuredClone(INITIAL_SEED.kycSubmissions),
       }
     : {
@@ -218,6 +275,10 @@ function loadFallbackStore(allowSeed = true): FallbackStore {
         domainErrorLogs: [],
         blogPosts: [],
         blogComments: [],
+        blogReactions: [],
+        blogRatings: [],
+        supportTickets: [],
+        ticketMessages: [],
         kycSubmissions: [],
       };
   saveFallbackStore(memoryStore);
@@ -320,6 +381,10 @@ async function ensurePgSeeded(allowSeed: boolean) {
       kycConfigJson: INITIAL_SEED.platformSettings.kycConfigJson,
       blogConfigJson: INITIAL_SEED.platformSettings.blogConfigJson,
       paymentConfigJson: INITIAL_SEED.platformSettings.paymentConfigJson,
+      aiConfigJson: INITIAL_SEED.platformSettings.aiConfigJson,
+      analyticsConfigJson: INITIAL_SEED.platformSettings.analyticsConfigJson,
+      apiKeysJson: INITIAL_SEED.platformSettings.apiKeysJson,
+      templateVisibilityMode: INITIAL_SEED.platformSettings.templateVisibilityMode,
       updatedBy: 'seed',
     });
   }
@@ -588,6 +653,151 @@ function buildResolvedTenantContext(
   };
 }
 
+export function parseAiFeatureConfig(
+  rawJson?: string,
+  merchantId?: number | null
+): AiFeatureConfig {
+  const defaults: AiFeatureConfig = {
+    globalAiEnabled: true,
+    conciergeEnabled: true,
+    moodboardEnabled: true,
+    gemmaFaqBotEnabled: true,
+    venueAiEnabled: true,
+    tenantOverrides: {},
+  };
+  let parsed: Partial<AiFeatureConfig> = {};
+  try {
+    parsed = rawJson ? JSON.parse(rawJson) : {};
+  } catch {
+    parsed = {};
+  }
+  const merged: AiFeatureConfig = {
+    ...defaults,
+    ...parsed,
+    tenantOverrides: parsed.tenantOverrides || {},
+  };
+  if (
+    merchantId &&
+    merged.tenantOverrides &&
+    merged.tenantOverrides[String(merchantId)] === false
+  ) {
+    return {
+      ...merged,
+      globalAiEnabled: false,
+    };
+  }
+  return merged;
+}
+
+function sanitizeApiKeysJsonForClient(rawJson?: string): string {
+  try {
+    const arr = rawJson ? (JSON.parse(rawJson) as PublicApiKeyRecord[]) : [];
+    if (!Array.isArray(arr)) return '[]';
+    return JSON.stringify(arr.map((k) => ({ ...k, keyHash: '' })));
+  } catch {
+    return '[]';
+  }
+}
+
+function applyTemplateVisibilityPolicy<
+  M extends { id: number; ownerUid: string },
+  P extends { id: number; merchantId: number; title: string },
+  I extends { id: number; merchantId: number; title: string },
+  B extends { id: number; customerUid: string },
+  BP extends { id: number; authorUid: string },
+  T extends { id: number; requesterUid: string }
+>(params: {
+  mode: TemplateVisibilityMode;
+  policy: EnvironmentPolicy;
+  merchants: M[];
+  packages: P[];
+  portfolioItems: I[];
+  bookings: B[];
+  blogPosts: BP[];
+  supportTickets: T[];
+}): {
+  merchants: M[];
+  packages: P[];
+  portfolioItems: I[];
+  bookings: B[];
+  blogPosts: BP[];
+  supportTickets: T[];
+  summary: TemplateAutoHideSummary;
+} {
+  const effectiveMode: TemplateVisibilityMode =
+    params.policy.mode === 'production' || !params.policy.autoSeedDemoData
+      ? 'always_hide'
+      : params.mode === 'always_show' || params.mode === 'always_hide'
+        ? params.mode
+        : 'auto';
+
+  const isSeedMerchant = (m: M) => m.ownerUid.startsWith('seed-');
+  const isSeedPackage = (p: P) =>
+    p.id <= 5 && INITIAL_SEED.packages.some((sp) => sp.id === p.id && sp.title === p.title);
+  const isSeedPortfolio = (i: I) =>
+    i.id <= 5 && INITIAL_SEED.portfolioItems.some((si) => si.id === i.id && si.title === i.title);
+  const isSeedBooking = (b: B) => b.customerUid.startsWith('seed-');
+  const isSeedBlog = (b: BP) =>
+    b.id <= 3 && (b.authorUid.startsWith('seed-') || b.authorUid === 'system');
+  const isSeedTicket = (t: T) => t.requesterUid.startsWith('seed-');
+
+  const realCounts = {
+    merchants: params.merchants.filter((m) => !isSeedMerchant(m)).length,
+    packages: params.packages.filter((p) => !isSeedPackage(p)).length,
+    portfolioItems: params.portfolioItems.filter((i) => !isSeedPortfolio(i)).length,
+    bookings: params.bookings.filter((b) => !isSeedBooking(b)).length,
+    blogPosts: params.blogPosts.filter((b) => !isSeedBlog(b)).length,
+    supportTickets: params.supportTickets.filter((t) => !isSeedTicket(t)).length,
+  };
+
+  const hiddenCollections: string[] = [];
+
+  const filterSection = <X>(
+    name: keyof typeof realCounts,
+    items: X[],
+    isSeedFn: (item: X) => boolean
+  ): X[] => {
+    if (effectiveMode === 'always_show') return items;
+    if (effectiveMode === 'always_hide') {
+      hiddenCollections.push(name);
+      return items.filter((item) => !isSeedFn(item));
+    }
+    if (realCounts[name] > 0) {
+      hiddenCollections.push(name);
+      return items.filter((item) => !isSeedFn(item));
+    }
+    return items;
+  };
+
+  return {
+    merchants: filterSection('merchants', params.merchants, isSeedMerchant),
+    packages: filterSection('packages', params.packages, isSeedPackage),
+    portfolioItems: filterSection('portfolioItems', params.portfolioItems, isSeedPortfolio),
+    bookings: filterSection('bookings', params.bookings, isSeedBooking),
+    blogPosts: filterSection('blogPosts', params.blogPosts, isSeedBlog),
+    supportTickets: filterSection('supportTickets', params.supportTickets, isSeedTicket),
+    summary: {
+      mode: effectiveMode,
+      hiddenCollections,
+      realCounts,
+    },
+  };
+}
+
+export async function getRawStorageConfigJson(): Promise<string> {
+  return withPgOrFallback(
+    async () => {
+      const rows = await db
+        .select({ storageConfigJson: platformSettings.storageConfigJson })
+        .from(platformSettings)
+        .limit(1);
+      return rows[0]?.storageConfigJson || INITIAL_SEED.platformSettings.storageConfigJson;
+    },
+    (store) =>
+      store.platformSettings.storageConfigJson || INITIAL_SEED.platformSettings.storageConfigJson
+  );
+}
+
 export async function getBootstrapData(options?: {
   requestedHost?: string;
   previewDomainQuery?: string;
@@ -611,6 +821,10 @@ export async function getBootstrapData(options?: {
         allDomainErrors,
         allBlogPosts,
         allBlogComments,
+        allBlogReactions,
+        allBlogRatings,
+        allTickets,
+        allTicketMessages,
         allKycSubmissions,
       ] = await Promise.all([
         db.select().from(merchants),
@@ -626,6 +840,10 @@ export async function getBootstrapData(options?: {
         db.select().from(domainErrorLogs).orderBy(desc(domainErrorLogs.createdAt)).limit(80),
         db.select().from(blogPosts).orderBy(desc(blogPosts.createdAt)),
         db.select().from(blogComments).orderBy(desc(blogComments.createdAt)),
+        db.select().from(blogReactions).orderBy(desc(blogReactions.createdAt)),
+        db.select().from(blogRatings).orderBy(desc(blogRatings.createdAt)),
+        db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt)),
+        db.select().from(ticketMessages).orderBy(ticketMessages.createdAt),
         db.select().from(kycSubmissions).orderBy(desc(kycSubmissions.createdAt)),
       ]);
       const rawSettings = settingsRows[0];
@@ -645,6 +863,12 @@ export async function getBootstrapData(options?: {
             blogConfigJson: rawSettings.blogConfigJson || INITIAL_SEED.platformSettings.blogConfigJson,
             paymentConfigJson:
               rawSettings.paymentConfigJson || INITIAL_SEED.platformSettings.paymentConfigJson,
+            aiConfigJson: rawSettings.aiConfigJson || INITIAL_SEED.platformSettings.aiConfigJson,
+            analyticsConfigJson:
+              rawSettings.analyticsConfigJson || INITIAL_SEED.platformSettings.analyticsConfigJson,
+            apiKeysJson: rawSettings.apiKeysJson || INITIAL_SEED.platformSettings.apiKeysJson,
+            templateVisibilityMode:
+              (rawSettings.templateVisibilityMode as TemplateVisibilityMode) || 'auto',
             updatedBy: rawSettings.updatedBy,
           }
         : INITIAL_SEED.platformSettings;
@@ -652,46 +876,61 @@ export async function getBootstrapData(options?: {
       if (persistedMode) cachedAppEnvMode = persistedMode;
       const policy = resolveEnvironmentPolicy(persistedMode ?? getEffectiveAppEnvMode(), 'postgresql');
 
-      const seedMerchantIds = new Set(
-        allMerchants.filter((m) => m.ownerUid.startsWith('seed-')).map((m) => m.id)
-      );
-      const visibleMerchants = policy.autoSeedDemoData
-        ? allMerchants
-        : allMerchants.filter((m) => !m.ownerUid.startsWith('seed-'));
-      const visibleBookings = policy.autoSeedDemoData
-        ? allBookings
-        : allBookings.filter((b) => !b.customerUid.startsWith('seed-'));
-      const visibleBookingIds = new Set(visibleBookings.map((b) => b.id));
+      const rawStorageJson = normalizedSettings.storageConfigJson;
+      const cdnVaultStatus = extractPublicVaultStatus(rawStorageJson);
 
-      const normalizedMerchants = visibleMerchants.map(({ createdAt: _c, ...rest }) => rest);
+      const sectionResult = applyTemplateVisibilityPolicy({
+        mode: (normalizedSettings.templateVisibilityMode || 'auto') as TemplateVisibilityMode,
+        policy,
+        merchants: allMerchants,
+        packages: allPackages,
+        portfolioItems: allPortfolio,
+        bookings: allBookings,
+        blogPosts: allBlogPosts.map((b) => ({ ...b, createdAt: toIso(b.createdAt) })),
+        supportTickets: allTickets.map((t) => ({
+          ...t,
+          createdAt: toIso(t.createdAt),
+          updatedAt: toIso(t.updatedAt),
+        })),
+      });
+
+      const visibleBookingIds = new Set(sectionResult.bookings.map((b) => b.id));
+      const visiblePostIds = new Set(sectionResult.blogPosts.map((p) => p.id));
+      const normalizedMerchants = sectionResult.merchants.map(({ createdAt: _c, ...rest }) => rest);
       const normalizedDomains = allDomains.map((d) => ({ ...d, createdAt: toIso(d.createdAt) }));
+      const resolvedTenant = buildResolvedTenantContext(
+        normalizedMerchants,
+        normalizedDomains,
+        options?.requestedHost,
+        options?.previewDomainQuery
+      );
+
+      const msgByTicket = new Map<number, typeof allTicketMessages>();
+      for (const m of allTicketMessages) {
+        const list = msgByTicket.get(m.ticketId) || [];
+        list.push(m);
+        msgByTicket.set(m.ticketId, list);
+      }
 
       return {
         merchants: normalizedMerchants,
-        packages: (policy.autoSeedDemoData
-          ? allPackages
-          : allPackages.filter((p) => !seedMerchantIds.has(p.merchantId))
-        ).map(({ createdAt: _c, ...rest }) => rest),
-        portfolioItems: (policy.autoSeedDemoData
-          ? allPortfolio
-          : allPortfolio.filter((i) => !seedMerchantIds.has(i.merchantId))
-        ).map(({ createdAt: _c, ...rest }) => rest),
-        bookings: visibleBookings.map(({ createdAt: _c, ...rest }) => rest),
-        payments: (policy.autoSeedDemoData
-          ? allPayments
-          : allPayments.filter((p) => visibleBookingIds.has(p.bookingId))
-        ).map((p) => ({
-          id: p.id,
-          bookingId: p.bookingId,
-          merchantId: p.merchantId,
-          gateway: p.gateway,
-          amount: p.amount,
-          currency: p.currency,
-          qrisPayload: p.qrisPayload,
-          status: p.status,
-          externalRef: p.externalRef,
-          paidAt: toIsoNullable(p.paidAt) ?? '',
-        })),
+        packages: sectionResult.packages.map(({ createdAt: _c, ...rest }) => rest),
+        portfolioItems: sectionResult.portfolioItems.map(({ createdAt: _c, ...rest }) => rest),
+        bookings: sectionResult.bookings.map(({ createdAt: _c, ...rest }) => rest),
+        payments: allPayments
+          .filter((p) => visibleBookingIds.has(p.bookingId) || sectionResult.summary.mode === 'always_show')
+          .map((p) => ({
+            id: p.id,
+            bookingId: p.bookingId,
+            merchantId: p.merchantId,
+            gateway: p.gateway,
+            amount: p.amount,
+            currency: p.currency,
+            qrisPayload: p.qrisPayload,
+            status: p.status,
+            externalRef: p.externalRef,
+            paidAt: toIsoNullable(p.paidAt) ?? '',
+          })),
         reviews: (policy.autoSeedDemoData
           ? allReviews
           : allReviews.filter((r) => !r.customerUid.startsWith('seed-'))
@@ -703,27 +942,48 @@ export async function getBootstrapData(options?: {
           ...n,
           sentAt: toIso(n.sentAt),
         })),
-        platformSettings: normalizedSettings,
+        platformSettings: {
+          ...normalizedSettings,
+          storageConfigJson: sanitizeStorageConfigJsonForClient(rawStorageJson),
+          apiKeysJson: sanitizeApiKeysJsonForClient(normalizedSettings.apiKeysJson),
+        },
         auditLogs: allLogs.map((l) => ({
           ...l,
           createdAt: toIso(l.createdAt),
         })),
         tenantDomains: normalizedDomains,
         domainErrorLogs: allDomainErrors.map((e) => ({ ...e, createdAt: toIso(e.createdAt) })),
-        blogPosts: allBlogPosts.map((b) => ({ ...b, createdAt: toIso(b.createdAt) })),
-        blogComments: allBlogComments.map((c) => ({ ...c, createdAt: toIso(c.createdAt) })),
+        blogPosts: sectionResult.blogPosts,
+        blogComments: allBlogComments
+          .filter((c) => visiblePostIds.has(c.postId))
+          .map((c) => ({ ...c, createdAt: toIso(c.createdAt) })),
+        blogReactions: allBlogReactions
+          .filter((r) => visiblePostIds.has(r.postId))
+          .map((r) => ({ ...r, createdAt: toIso(r.createdAt) })),
+        blogRatings: allBlogRatings
+          .filter((r) => visiblePostIds.has(r.postId))
+          .map((r) => ({ ...r, createdAt: toIso(r.createdAt) })),
+        supportTickets: sectionResult.supportTickets.map((t) => ({
+          ...t,
+          messages: (msgByTicket.get(t.id) || []).map((m) => ({
+            ...m,
+            createdAt: toIso(m.createdAt),
+          })),
+        })),
         kycSubmissions: allKycSubmissions.map((k) => ({
           ...k,
           createdAt: toIso(k.createdAt),
           updatedAt: toIso(k.updatedAt),
         })),
-        resolvedTenant: buildResolvedTenantContext(
-          normalizedMerchants,
-          normalizedDomains,
-          options?.requestedHost,
-          options?.previewDomainQuery
-        ),
+        resolvedTenant,
         environmentPolicy: policy,
+        aiEffectiveConfig: parseAiFeatureConfig(
+          normalizedSettings.aiConfigJson,
+          resolvedTenant.merchantId
+        ),
+        cdnVaultStatus,
+        templateAutoHideSummary: sectionResult.summary,
+        demoAuthAvailable: policy.mode === 'demo' || policy.mode === 'development',
       };
     },
     (store) => {
@@ -734,51 +994,71 @@ export async function getBootstrapData(options?: {
         'json_fallback'
       );
 
-      const seedMerchantIds = new Set(
-        store.merchants.filter((m) => m.ownerUid.startsWith('seed-')).map((m) => m.id)
+      const rawStorageJson = store.platformSettings.storageConfigJson;
+      const cdnVaultStatus = extractPublicVaultStatus(rawStorageJson);
+
+      const sectionResult = applyTemplateVisibilityPolicy({
+        mode: (store.platformSettings.templateVisibilityMode || 'auto') as TemplateVisibilityMode,
+        policy,
+        merchants: store.merchants,
+        packages: store.packages,
+        portfolioItems: store.portfolioItems,
+        bookings: store.bookings,
+        blogPosts: store.blogPosts,
+        supportTickets: store.supportTickets,
+      });
+
+      const visibleBookingIds = new Set(sectionResult.bookings.map((b) => b.id));
+      const visiblePostIds = new Set(sectionResult.blogPosts.map((p) => p.id));
+      const resolvedTenant = buildResolvedTenantContext(
+        sectionResult.merchants,
+        store.tenantDomains,
+        options?.requestedHost,
+        options?.previewDomainQuery
       );
-      const visibleMerchants = policy.autoSeedDemoData
-        ? store.merchants
-        : store.merchants.filter((m) => !m.ownerUid.startsWith('seed-'));
-      const visibleBookings = policy.autoSeedDemoData
-        ? store.bookings
-        : store.bookings.filter((b) => !b.customerUid.startsWith('seed-'));
-      const visibleBookingIds = new Set(visibleBookings.map((b) => b.id));
 
       return {
-        merchants: visibleMerchants,
-        packages: policy.autoSeedDemoData
-          ? store.packages
-          : store.packages.filter((p) => !seedMerchantIds.has(p.merchantId)),
-        portfolioItems: policy.autoSeedDemoData
-          ? store.portfolioItems
-          : store.portfolioItems.filter((i) => !seedMerchantIds.has(i.merchantId)),
-        bookings: visibleBookings,
-        payments: policy.autoSeedDemoData
-          ? store.payments
-          : store.payments.filter((p) => visibleBookingIds.has(p.bookingId)),
+        merchants: sectionResult.merchants,
+        packages: sectionResult.packages,
+        portfolioItems: sectionResult.portfolioItems,
+        bookings: sectionResult.bookings,
+        payments: store.payments.filter(
+          (p) => visibleBookingIds.has(p.bookingId) || sectionResult.summary.mode === 'always_show'
+        ),
         reviews: policy.autoSeedDemoData
           ? store.reviews
           : store.reviews.filter((r) => !r.customerUid.startsWith('seed-')),
         notificationsLog: policy.autoSeedDemoData
           ? store.notificationsLog
           : store.notificationsLog.filter((n) => !n.bookingId || visibleBookingIds.has(n.bookingId)),
-        platformSettings: store.platformSettings,
+        platformSettings: {
+          ...store.platformSettings,
+          storageConfigJson: sanitizeStorageConfigJsonForClient(rawStorageJson),
+          apiKeysJson: sanitizeApiKeysJsonForClient(store.platformSettings.apiKeysJson),
+        },
         auditLogs: store.auditLogs,
         tenantDomains: store.tenantDomains,
         domainErrorLogs: store.domainErrorLogs,
-        blogPosts: store.blogPosts,
-        blogComments: store.blogComments,
+        blogPosts: sectionResult.blogPosts,
+        blogComments: store.blogComments.filter((c) => visiblePostIds.has(c.postId)),
+        blogReactions: store.blogReactions.filter((r) => visiblePostIds.has(r.postId)),
+        blogRatings: store.blogRatings.filter((r) => visiblePostIds.has(r.postId)),
+        supportTickets: sectionResult.supportTickets.map((t) => ({
+          ...t,
+          messages: store.ticketMessages.filter((m) => m.ticketId === t.id),
+        })),
         kycSubmissions: policy.autoSeedDemoData
           ? store.kycSubmissions
           : store.kycSubmissions.filter((k) => !k.userUid.startsWith('seed-')),
-        resolvedTenant: buildResolvedTenantContext(
-          visibleMerchants,
-          store.tenantDomains,
-          options?.requestedHost,
-          options?.previewDomainQuery
-        ),
+        resolvedTenant,
         environmentPolicy: policy,
+        aiEffectiveConfig: parseAiFeatureConfig(
+          store.platformSettings.aiConfigJson,
+          resolvedTenant.merchantId
+        ),
+        cdnVaultStatus,
+        templateAutoHideSummary: sectionResult.summary,
+        demoAuthAvailable: policy.mode === 'demo' || policy.mode === 'development',
       };
     },
     { allowUnlockedProductionReadFallback: true }
@@ -1591,6 +1871,10 @@ export async function updatePlatformSettings(
     kycConfigJson: string;
     blogConfigJson: string;
     paymentConfigJson: string;
+    aiConfigJson: string;
+    analyticsConfigJson: string;
+    apiKeysJson: string;
+    templateVisibilityMode: string;
     updatedBy: string;
   }>
 ) {
@@ -2104,6 +2388,7 @@ export async function getBlogPostById(id: number) {
 
 export async function createBlogComment(input: {
   postId: number;
+  parentId?: number | null;
   authorUid: string;
   authorName: string;
   authorEmail: string;
@@ -2117,6 +2402,7 @@ export async function createBlogComment(input: {
         .insert(blogComments)
         .values({
           postId: input.postId,
+          parentId: input.parentId ?? null,
           authorUid: input.authorUid,
           authorName: input.authorName,
           authorEmail: input.authorEmail,
@@ -2134,6 +2420,7 @@ export async function createBlogComment(input: {
           ? Math.max(...store.blogComments.map((c) => c.id)) + 1
           : 1,
         postId: input.postId,
+        parentId: input.parentId ?? null,
         authorUid: input.authorUid,
         authorName: input.authorName,
         authorEmail: input.authorEmail,
@@ -2146,6 +2433,131 @@ export async function createBlogComment(input: {
       store.blogComments.unshift(comment);
       saveFallbackStore(store);
       return comment;
+    }
+  );
+}
+
+export async function toggleBlogReaction(input: {
+  postId: number;
+  actorUid: string;
+  reactionType: BlogReactionType;
+}) {
+  return withPgOrFallback(
+    async () => {
+      const existing = await db
+        .select()
+        .from(blogReactions)
+        .where(
+          and(
+            eq(blogReactions.postId, input.postId),
+            eq(blogReactions.actorUid, input.actorUid),
+            eq(blogReactions.reactionType, input.reactionType)
+          )
+        )
+        .limit(1);
+
+      if (existing.length > 0) {
+        await db.delete(blogReactions).where(eq(blogReactions.id, existing[0].id));
+        return { toggled: 'removed' as const, id: existing[0].id };
+      }
+
+      const [inserted] = await db
+        .insert(blogReactions)
+        .values({
+          postId: input.postId,
+          actorUid: input.actorUid,
+          reactionType: input.reactionType,
+        })
+        .returning();
+      return {
+        toggled: 'added' as const,
+        reaction: { ...inserted, createdAt: toIso(inserted.createdAt) },
+      };
+    },
+    (store) => {
+      const idx = store.blogReactions.findIndex(
+        (r) =>
+          r.postId === input.postId &&
+          r.actorUid === input.actorUid &&
+          r.reactionType === input.reactionType
+      );
+      if (idx >= 0) {
+        const [removed] = store.blogReactions.splice(idx, 1);
+        saveFallbackStore(store);
+        return { toggled: 'removed' as const, id: removed.id };
+      }
+      const next = {
+        id: store.blogReactions.length
+          ? Math.max(...store.blogReactions.map((r) => r.id)) + 1
+          : 1,
+        postId: input.postId,
+        actorUid: input.actorUid,
+        reactionType: input.reactionType,
+        createdAt: new Date().toISOString(),
+      };
+      store.blogReactions.unshift(next);
+      saveFallbackStore(store);
+      return { toggled: 'added' as const, reaction: next };
+    }
+  );
+}
+
+export async function upsertBlogRating(input: {
+  postId: number;
+  actorUid: string;
+  actorName: string;
+  rating: number;
+}) {
+  const clamped = Math.max(1, Math.min(5, Math.round(input.rating)));
+  return withPgOrFallback(
+    async () => {
+      const existing = await db
+        .select()
+        .from(blogRatings)
+        .where(and(eq(blogRatings.postId, input.postId), eq(blogRatings.actorUid, input.actorUid)))
+        .limit(1);
+
+      if (existing.length > 0) {
+        const [updated] = await db
+          .update(blogRatings)
+          .set({ rating: clamped, actorName: input.actorName })
+          .where(eq(blogRatings.id, existing[0].id))
+          .returning();
+        return { ...updated, createdAt: toIso(updated.createdAt) };
+      }
+
+      const [inserted] = await db
+        .insert(blogRatings)
+        .values({
+          postId: input.postId,
+          actorUid: input.actorUid,
+          actorName: input.actorName,
+          rating: clamped,
+        })
+        .returning();
+      return { ...inserted, createdAt: toIso(inserted.createdAt) };
+    },
+    (store) => {
+      const existing = store.blogRatings.find(
+        (r) => r.postId === input.postId && r.actorUid === input.actorUid
+      );
+      if (existing) {
+        existing.rating = clamped;
+        existing.actorName = input.actorName;
+        saveFallbackStore(store);
+        return existing;
+      }
+      const next = {
+        id: store.blogRatings.length ? Math.max(...store.blogRatings.map((r) => r.id)) + 1 : 1,
+        postId: input.postId,
+        actorUid: input.actorUid,
+        actorName: input.actorName,
+        rating: clamped,
+        createdAt: new Date().toISOString(),
+      };
+      store.blogRatings.unshift(next);
+      saveFallbackStore(store);
+      return next;
     }
   );
 }
@@ -2364,4 +2776,288 @@ export async function updateKycSubmissionStatus(params: {
     }
   );
 }
+
+// ==================== SUPPORT TICKETS & THREADED MESSAGES ====================
+
+export async function listSupportTickets(filterUid?: string) {
+  return withPgOrFallback(
+    async () => {
+      const tickets = filterUid
+        ? await db
+            .select()
+            .from(supportTickets)
+            .where(eq(supportTickets.requesterUid, filterUid))
+            .orderBy(desc(supportTickets.createdAt))
+        : await db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt));
+      const allMsgs = await db.select().from(ticketMessages).orderBy(ticketMessages.createdAt);
+      const byTicket = new Map<number, typeof allMsgs>();
+      for (const m of allMsgs) {
+        const list = byTicket.get(m.ticketId) || [];
+        list.push(m);
+        byTicket.set(m.ticketId, list);
+      }
+      return tickets.map((t) => ({
+        ...t,
+        createdAt: toIso(t.createdAt),
+        updatedAt: toIso(t.updatedAt),
+        messages: (byTicket.get(t.id) || []).map((m) => ({
+          ...m,
+          createdAt: toIso(m.createdAt),
+        })),
+      }));
+    },
+    (store) => {
+      const rows = filterUid
+        ? store.supportTickets.filter((t) => t.requesterUid === filterUid)
+        : store.supportTickets;
+      return rows.map((t) => ({
+        ...t,
+        messages: store.ticketMessages.filter((m) => m.ticketId === t.id),
+      }));
+    }
+  );
+}
+
+export async function createSupportTicket(input: {
+  merchantId?: number | null;
+  bookingCode?: string;
+  requesterUid: string;
+  requesterName: string;
+  requesterEmail: string;
+  subject: string;
+  category: SupportTicketCategory;
+  priority: SupportTicketPriority;
+  initialMessage: string;
+  senderRole: string;
+}) {
+  const ticketCode = `TKT-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 8999)}`;
+  const nowIso = new Date().toISOString();
+
+  return withPgOrFallback(
+    async () => {
+      const [inserted] = await db
+        .insert(supportTickets)
+        .values({
+          ticketCode,
+          merchantId: input.merchantId ?? null,
+          bookingCode: input.bookingCode || '',
+          requesterUid: input.requesterUid,
+          requesterName: input.requesterName,
+          requesterEmail: input.requesterEmail,
+          subject: input.subject,
+          category: input.category,
+          priority: input.priority,
+          status: 'open',
+        })
+        .returning();
+
+      const [msg] = await db
+        .insert(ticketMessages)
+        .values({
+          ticketId: inserted.id,
+          senderUid: input.requesterUid,
+          senderName: input.requesterName,
+          senderRole: input.senderRole,
+          message: input.initialMessage,
+        })
+        .returning();
+
+      return {
+        ...inserted,
+        createdAt: toIso(inserted.createdAt),
+        updatedAt: toIso(inserted.updatedAt),
+        messages: [{ ...msg, createdAt: toIso(msg.createdAt) }],
+      };
+    },
+    (store) => {
+      const ticketId = store.supportTickets.length
+        ? Math.max(...store.supportTickets.map((t) => t.id)) + 1
+        : 1;
+      const ticket = {
+        id: ticketId,
+        ticketCode,
+        merchantId: input.merchantId ?? null,
+        bookingCode: input.bookingCode || '',
+        requesterUid: input.requesterUid,
+        requesterName: input.requesterName,
+        requesterEmail: input.requesterEmail,
+        subject: input.subject,
+        category: input.category,
+        priority: input.priority,
+        status: 'open',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const msg = {
+        id: store.ticketMessages.length
+          ? Math.max(...store.ticketMessages.map((m) => m.id)) + 1
+          : 1,
+        ticketId,
+        senderUid: input.requesterUid,
+        senderName: input.requesterName,
+        senderRole: input.senderRole,
+        message: input.initialMessage,
+        createdAt: nowIso,
+      };
+      store.supportTickets.unshift(ticket);
+      store.ticketMessages.push(msg);
+      saveFallbackStore(store);
+      return { ...ticket, messages: [msg] };
+    }
+  );
+}
+
+export async function addSupportTicketMessage(input: {
+  ticketId: number;
+  senderUid: string;
+  senderName: string;
+  senderRole: string;
+  message: string;
+}) {
+  const nowIso = new Date().toISOString();
+  return withPgOrFallback(
+    async () => {
+      const existing = await db
+        .select()
+        .from(supportTickets)
+        .where(eq(supportTickets.id, input.ticketId))
+        .limit(1);
+      if (existing.length === 0) return null;
+
+      const [msg] = await db
+        .insert(ticketMessages)
+        .values({
+          ticketId: input.ticketId,
+          senderUid: input.senderUid,
+          senderName: input.senderName,
+          senderRole: input.senderRole,
+          message: input.message,
+        })
+        .returning();
+
+      await db
+        .update(supportTickets)
+        .set({ updatedAt: new Date() })
+        .where(eq(supportTickets.id, input.ticketId));
+
+      return { ...msg, createdAt: toIso(msg.createdAt) };
+    },
+    (store) => {
+      const ticket = store.supportTickets.find((t) => t.id === input.ticketId);
+      if (!ticket) return null;
+      const msg = {
+        id: store.ticketMessages.length
+          ? Math.max(...store.ticketMessages.map((m) => m.id)) + 1
+          : 1,
+        ticketId: input.ticketId,
+        senderUid: input.senderUid,
+        senderName: input.senderName,
+        senderRole: input.senderRole,
+        message: input.message,
+        createdAt: nowIso,
+      };
+      store.ticketMessages.push(msg);
+      ticket.updatedAt = nowIso;
+      saveFallbackStore(store);
+      return msg;
+    }
+  );
+}
+
+export async function updateSupportTicketStatus(ticketId: number, status: SupportTicketStatus) {
+  const nowIso = new Date().toISOString();
+  return withPgOrFallback(
+    async () => {
+      const [updated] = await db
+        .update(supportTickets)
+        .set({ status, updatedAt: new Date() })
+        .where(eq(supportTickets.id, ticketId))
+        .returning();
+      return updated
+        ? { ...updated, createdAt: toIso(updated.createdAt), updatedAt: toIso(updated.updatedAt) }
+        : null;
+    },
+    (store) => {
+      const ticket = store.supportTickets.find((t) => t.id === ticketId);
+      if (!ticket) return null;
+      ticket.status = status;
+      ticket.updatedAt = nowIso;
+      saveFallbackStore(store);
+      return ticket;
+    }
+  );
+}
+
+// ==================== PUBLIC REST API KEYS ====================
+
+export async function getRawApiKeysList(): Promise<PublicApiKeyRecord[]> {
+  const settings = await getPlatformSettingsRecord();
+  try {
+    const arr = settings.apiKeysJson ? JSON.parse(settings.apiKeysJson) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function createPublicApiKeyRecord(input: {
+  label: string;
+  scopes: string[];
+  createdBy: string;
+}): Promise<{ record: PublicApiKeyRecord; rawSecretKey: string }> {
+  const randomToken = crypto.randomBytes(24).toString('hex');
+  const rawSecretKey = `lns_live_${randomToken}`;
+  const keyHash = crypto.createHash('sha256').update(rawSecretKey).digest('hex');
+  const record: PublicApiKeyRecord = {
+    id: `key_${crypto.randomBytes(6).toString('hex')}`,
+    label: input.label.trim().slice(0, 64) || 'External Client Key',
+    prefix: `${rawSecretKey.slice(0, 14)}…`,
+    keyHash,
+    scopes: input.scopes.length > 0 ? input.scopes : ['read:studios', 'read:packages', 'read:portfolio', 'read:blog'],
+    createdBy: input.createdBy,
+    createdAt: new Date().toISOString(),
+    lastUsedAt: null,
+    revoked: false,
+  };
+  const existing = await getRawApiKeysList();
+  const nextList = [record, ...existing];
+  await updatePlatformSettings({
+    apiKeysJson: JSON.stringify(nextList),
+    updatedBy: input.createdBy,
+  });
+  return {
+    record: { ...record, keyHash: '' },
+    rawSecretKey,
+  };
+}
+
+export async function revokePublicApiKeyRecord(id: string, actorEmail: string) {
+  const existing = await getRawApiKeysList();
+  const target = existing.find((k) => k.id === id);
+  if (!target) return null;
+  target.revoked = true;
+  await updatePlatformSettings({
+    apiKeysJson: JSON.stringify(existing),
+    updatedBy: actorEmail,
+  });
+  return { ...target, keyHash: '' };
+}
+
+export async function verifyPublicApiKey(rawKey: string, requiredScope: string): Promise<boolean> {
+  if (!rawKey || !rawKey.startsWith('lns_live_')) return false;
+  const hash = crypto.createHash('sha256').update(rawKey.trim()).digest('hex');
+  const keys = await getRawApiKeysList();
+  const matched = keys.find((k) => !k.revoked && k.keyHash === hash);
+  if (!matched) return false;
+  if (!matched.scopes.includes(requiredScope) && !matched.scopes.includes('read:*')) {
+    return false;
+  }
+  matched.lastUsedAt = new Date().toISOString();
+  await updatePlatformSettings({
+    apiKeysJson: JSON.stringify(keys),
+    updatedBy: `api_key:${matched.id}`,
+  }).catch(() => {});
+  return true;
+}
+
 

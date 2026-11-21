@@ -63,6 +63,22 @@
       "preferredLang": "id",
       "preferredCurrency": "IDR",
       "createdAt": "2026-11-05T09:00:00.000Z"
+    },
+    {
+      "id": 105,
+      "uid": "demo-sim-superadmin",
+      "email": "superadmin.demo@lensastudio.id",
+      "fullName": "Root Architect (Super Admin)",
+      "avatarUrl": "",
+      "role": "super_admin",
+      "staffDepartment": "",
+      "assignedMerchantId": null,
+      "kycStatus": "unverified",
+      "twoFactorEnabled": false,
+      "twoFactorSecret": "",
+      "preferredLang": "id",
+      "preferredCurrency": "IDR",
+      "createdAt": "2026-11-21T14:53:32.143Z"
     }
   ],
   "merchants": [
@@ -513,14 +529,150 @@
     "customCss": "/* Optional Studio CSS Overrides */\n.studio-accent-line { letter-spacing: 0.04em; }",
     "smtpConfigJson": "{\"host\":\"smtp.resend.com\",\"port\":587,\"secure\":false,\"senderName\":\"LensaStudio Notifications\",\"senderEmail\":\"bookings@lensastudio.id\",\"username\":\"resend\",\"configured\":true}",
     "whatsappConfigJson": "{\"activeProvider\":\"fonnte\",\"senderNumber\":\"+6281100009999\",\"autoNotifyOnPaid\":true,\"autoNotifyOnDelivery\":true,\"webhookSharedSecret\":\"lensa-wa-bridge-secret\",\"messageTemplatePaid\":\"Halo {{customerName}}, pembayaran QRIS {{bookingCode}} sebesar {{amount}} telah diterima (PAID). Jadwal sesi: {{sessionDate}} di {{venueName}}.\",\"messageTemplateReady\":\"Halo {{customerName}}, galeri foto {{bookingCode}} sudah siap di Google Drive & CDN: {{deliveryUrl}}\",\"fonnte\":{\"endpointUrl\":\"https://api.fonnte.com/send\",\"deviceToken\":\"\",\"countryCode\":\"62\"},\"wablas\":{\"endpointUrl\":\"https://pati.wablas.com/api/v2/send-message\",\"apiToken\":\"\",\"secretKey\":\"\"},\"starsender\":{\"endpointUrl\":\"https://api.starsender.online/api/send\",\"apiKey\":\"\",\"deviceId\":\"\"},\"baileys_selfhost\":{\"bridgeBaseUrl\":\"http://localhost:3100\",\"sessionId\":\"lensastudio-main\",\"bridgeSecret\":\"lensa-wa-bridge-secret\",\"vpsHostLabel\":\"Pterodactyl / VPS Node 01\"},\"zapo_selfhost\":{\"bridgeBaseUrl\":\"http://localhost:3101\",\"sessionId\":\"lensastudio-zapo\",\"bridgeSecret\":\"lensa-wa-bridge-secret\",\"vpsHostLabel\":\"Pterodactyl Zapo Worker\"},\"nodeStatus\":{\"provider\":\"baileys_selfhost\",\"state\":\"connected\",\"phoneNumber\":\"6281100009999\",\"lastHeartbeatAt\":\"2026-11-20T08:40:11.304Z\"},\"provider\":\"Meta Cloud API / Fonnte Webhook\",\"endpointUrl\":\"https://api.fonnte.com/send\",\"autoNotifyBooking\":true,\"autoNotifyReminder\":true}",
-    "storageConfigJson": "{\"primaryDriver\":\"google_drive\",\"backupDriver\":\"google_drive_backup\",\"cdnBaseUrl\":\"https://cdn.lensastudio.id\",\"cdnProvider\":\"Google Drive CDN + Cloudflare R2\",\"s3Endpoint\":\"https://s3.ap-southeast-1.amazonaws.com\",\"s3Bucket\":\"lensastudio-raw-archive\",\"gcsBucket\":\"gs://lensastudio-backups\",\"azureContainer\":\"lensastudio-media\",\"googleDriveCdn\":{\"enabled\":true,\"folderName\":\"LensaStudio_CDN_Public\",\"folderId\":\"\",\"autoShareEveryone\":true,\"publicDomainPrefix\":\"https://drive.google.com/uc?export=view&id=\",\"lastUploadAt\":\"\"},\"googleDriveBackup\":{\"enabled\":true,\"isPrivateAppDataBackup\":true,\"visibilityMode\":\"private_appdata\",\"openFolderName\":\"LensaStudio_Backups\",\"openFolderId\":\"\",\"includeFullSnapshot\":true,\"appManagedOnly\":true,\"lastBackupAt\":\"\",\"lastBackupFileId\":\"\"}}",
-    "dbEndpointsJson": "{\"activeDriver\":\"cloudsql_postgresql\",\"primaryHost\":\"/app/cloudsql/...:asia-southeast1:ai-studio-3b1b862e\",\"readReplicaUrl\":\"\",\"serverlessTarget\":\"vercel_node_edge\",\"vercelCompatible\":true,\"netlifyCompatible\":true,\"cloudflareCompatible\":true,\"awsLambdaCompatible\":true}",
+    "storageConfigJson": "{\"primaryDriver\":\"google_drive\",\"backupDriver\":\"google_drive_backup\",\"cdnBaseUrl\":\"https://cdn.lensastudio.id\",\"cdnProvider\":\"Google Drive CDN + Cloudflare R2\",\"s3Endpoint\":\"https://s3.ap-southeast-1.amazonaws.com\",\"s3Bucket\":\"lensastudio-raw-archive\",\"gcsBucket\":\"gs://lensastudio-backups\",\"azureContainer\":\"lensastudio-media\",\"googleDriveCdn\":{\"enabled\":true,\"folderName\":\"LensaStudio_CDN_Public\",\"folderId\":\"\",\"autoShareEveryone\":true,\"publicDomainPrefix\":\"https://drive.google.com/uc?export=view&id=\",\"lastUploadAt\":\"\",\"cdnAuthMeta\":{\"linked\":false,\"authMode\":\"none\",\"linkedCdnEmail\":\"\",\"linkedAt\":\"\",\"isPersistent\":false}},\"googleDriveBackup\":{\"enabled\":true,\"isPrivateAppDataBackup\":true,\"visibilityMode\":\"private_appdata\",\"openFolderName\":\"LensaStudio_Backups\",\"openFolderId\":\"\",\"includeFullSnapshot\":true,\"appManagedOnly\":true,\"lastBackupAt\":\"\",\"lastBackupFileId\":\"\"}}",
+    "dbEndpointsJson": "{\"activeDriver\":\"cloudsql_postgresql\",\"primaryHost\":\"/app/cloudsql/...:asia-southeast1:ai-studio-3b1b862e\",\"readReplicaUrl\":\"\",\"serverlessTarget\":\"vercel_node_edge\",\"vercelCompatible\":true,\"netlifyCompatible\":true,\"cloudflareCompatible\":true,\"awsLambdaCompatible\":true,\"appEnvMode\":\"demo\"}",
     "kycConfigJson": "{\"defaultProvider\":\"verihubs\",\"requireMerchantKyc\":true,\"tenantOverrides\":{\"2\":\"sumsub\",\"3\":\"vida\"},\"webhookBasePath\":\"/api/webhooks/kyc\"}",
     "blogConfigJson": "{\"defaultCommentPolicy\":\"instant_publish\",\"tenantOverrides\":{\"2\":\"approval_required\"},\"allowGuestRead\":true}",
-    "paymentConfigJson": "{\"activeProvider\":\"midtrans\",\"autoPollEnabled\":true,\"pollIntervalSeconds\":5,\"pollWindowMinutes\":30,\"midtrans\":{\"isSandbox\":true,\"merchantId\":\"G812345678\",\"clientKey\":\"\",\"serverKey\":\"\"},\"xendit\":{\"isSandbox\":true,\"secretKey\":\"\",\"webhookCallbackToken\":\"\"},\"gobiz\":{\"apiBaseUrl\":\"https://api.gobiz.co.id/journals/search\",\"merchantId\":\"\",\"outletId\":\"\",\"bearerToken\":\"\",\"sessionCookie\":\"\",\"useUniqueAmountCode\":true,\"webhookSecret\":\"lensa-gobiz-secret\"}}",
-    "updatedBy": "webhook:baileys_selfhost"
+    "paymentConfigJson": "{\"activeProvider\":\"midtrans\",\"autoPollEnabled\":true,\"pollIntervalSeconds\":5,\"pollWindowMinutes\":30,\"midtrans\":{\"isSandbox\":true,\"merchantId\":\"G812345678\",\"clientKey\":\"\",\"serverKey\":\"\"},\"xendit\":{\"isSandbox\":true,\"secretKey\":\"\",\"webhookCallbackToken\":\"\"},\"gobiz\":{\"apiBaseUrl\":\"https://api.gobiz.co.id/journals/search\",\"merchantId\":\"\",\"outletId\":\"\",\"bearerToken\":\"\",\"sessionCookie\":\"\",\"useUniqueAmountCode\":true,\"webhookSecret\":\"lensa-gobiz-secret\"},\"paymentReminders\":{\"enabled\":true,\"checkIntervalMinutes\":60,\"lastRunAt\":\"2026-11-21T14:34:40.605Z\",\"lastRunSentCount\":0,\"merchantRules\":{\"1\":{\"enabled\":true,\"remindAfterDays\":2,\"channels\":{\"whatsapp\":true,\"email\":true},\"cooldownHours\":24},\"2\":{\"enabled\":true,\"remindAfterDays\":2,\"channels\":{\"whatsapp\":true,\"email\":true},\"cooldownHours\":24},\"3\":{\"enabled\":true,\"remindAfterDays\":2,\"channels\":{\"whatsapp\":true,\"email\":true},\"cooldownHours\":24}}}}",
+    "aiConfigJson": "{\"globalAiEnabled\":true,\"conciergeEnabled\":true,\"moodboardEnabled\":true,\"gemmaFaqBotEnabled\":true,\"venueAiEnabled\":true,\"tenantOverrides\":{}}",
+    "analyticsConfigJson": "{\"enabled\":false,\"ga4MeasurementId\":\"\",\"gtmContainerId\":\"\",\"metaPixelId\":\"\",\"plausibleDomain\":\"\",\"plausibleScriptUrl\":\"https://plausible.io/js/script.js\",\"umamiWebsiteId\":\"\",\"umamiScriptUrl\":\"https://cloud.umami.is/script.js\"}",
+    "apiKeysJson": "[{\"id\":\"key_073373c6cf03\",\"label\":\"Smoke Key\",\"prefix\":\"lns_live_1618c…\",\"keyHash\":\"2156969d50b931ba300b3b7a1897f13f5524a4f160e749c45de4ccb1fad59728\",\"scopes\":[\"read:studios\",\"read:packages\",\"read:portfolio\",\"read:blog\"],\"createdBy\":\"superadmin.demo@lensastudio.id\",\"createdAt\":\"2026-11-21T14:53:32.699Z\",\"lastUsedAt\":\"2026-11-21T14:53:32.931Z\",\"revoked\":true}]",
+    "templateVisibilityMode": "auto",
+    "updatedBy": "system-restore"
   },
   "auditLogs": [
+    {
+      "id": 17,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "admin",
+      "action": "APP_ENV_MODE_CHANGED",
+      "resourceType": "environment",
+      "resourceId": "staging",
+      "metadataJson": "{\"mode\":\"staging\",\"paymentGatewayMode\":\"sandbox\",\"allowPaymentSimulation\":false,\"requireStrictSql\":false,\"autoSeedDemoData\":true}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:53:33.091Z"
+    },
+    {
+      "id": 16,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "admin",
+      "action": "APP_ENV_MODE_CHANGED",
+      "resourceType": "environment",
+      "resourceId": "development",
+      "metadataJson": "{\"mode\":\"development\",\"paymentGatewayMode\":\"sandbox\",\"allowPaymentSimulation\":true,\"requireStrictSql\":false,\"autoSeedDemoData\":true}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:53:33.006Z"
+    },
+    {
+      "id": 15,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "admin",
+      "action": "PUBLIC_API_KEY_REVOKED",
+      "resourceType": "api_key",
+      "resourceId": "key_073373c6cf03",
+      "metadataJson": "{}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:53:32.982Z"
+    },
+    {
+      "id": 14,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "admin",
+      "action": "PUBLIC_API_KEY_CREATED",
+      "resourceType": "api_key",
+      "resourceId": "key_073373c6cf03",
+      "metadataJson": "{\"label\":\"Smoke Key\",\"scopes\":[\"read:studios\",\"read:packages\",\"read:portfolio\",\"read:blog\"]}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:53:32.700Z"
+    },
+    {
+      "id": 13,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "super_admin",
+      "action": "SUPPORT_TICKET_CREATED",
+      "resourceType": "support_ticket",
+      "resourceId": "TKT-2026-9440",
+      "metadataJson": "{\"category\":\"domain_ssl\",\"priority\":\"high\"}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:53:32.604Z"
+    },
+    {
+      "id": 12,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "super_admin",
+      "action": "AI_FEATURE_GOVERNANCE_UPDATED",
+      "resourceType": "governance",
+      "resourceId": "ai_features",
+      "metadataJson": "{\"globalAiEnabled\":true,\"conciergeEnabled\":true,\"moodboardEnabled\":true,\"gemmaFaqBotEnabled\":true,\"venueAiEnabled\":true,\"tenantOverrides\":{}}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:53:32.503Z"
+    },
+    {
+      "id": 11,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "super_admin",
+      "action": "AI_FEATURE_GOVERNANCE_UPDATED",
+      "resourceType": "governance",
+      "resourceId": "ai_features",
+      "metadataJson": "{\"globalAiEnabled\":false,\"conciergeEnabled\":true,\"moodboardEnabled\":true,\"gemmaFaqBotEnabled\":true,\"venueAiEnabled\":true,\"tenantOverrides\":{}}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:53:32.454Z"
+    },
+    {
+      "id": 10,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "admin",
+      "action": "DRIVE_CDN_VAULT_UNLINKED",
+      "resourceType": "google_drive_cdn_vault",
+      "resourceId": "unlinked",
+      "metadataJson": "{}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:53:32.428Z"
+    },
+    {
+      "id": 9,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "admin",
+      "action": "DRIVE_CDN_VAULT_LINKED",
+      "resourceType": "google_drive_cdn_vault",
+      "resourceId": "cdnsaya@gmail.com",
+      "metadataJson": "{\"authMode\":\"oauth_refresh_token\",\"isPersistent\":true}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:53:32.319Z"
+    },
+    {
+      "id": 8,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "super_admin",
+      "action": "DEMO_DUMMY_ACCOUNT_LOGIN",
+      "resourceType": "auth_simulator",
+      "resourceId": "demo_super_admin",
+      "metadataJson": "{\"envMode\":\"demo\",\"role\":\"super_admin\"}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:53:32.145Z"
+    },
+    {
+      "id": 7,
+      "actorUid": "worker-scheduler",
+      "actorEmail": "reminders@worker.lensastudio.id",
+      "actorRole": "system",
+      "action": "PAYMENT_REMINDER_SWEEP",
+      "resourceType": "payment_reminder_worker",
+      "resourceId": "scheduler",
+      "metadataJson": "{\"pendingChecked\":1,\"sentCount\":0,\"forcePending\":false}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-21T14:34:40.607Z"
+    },
     {
       "id": 6,
       "actorUid": "guest",
@@ -704,6 +856,19 @@
   ],
   "blogComments": [
     {
+      "id": 7,
+      "postId": 1,
+      "parentId": 1,
+      "authorUid": "demo-sim-superadmin",
+      "authorName": "Root Architect (Super Admin)",
+      "authorEmail": "superadmin.demo@lensastudio.id",
+      "authorRole": "super_admin",
+      "content": "Smoke test nested reply",
+      "status": "pending",
+      "moderatedBy": "",
+      "createdAt": "2026-11-21T14:53:32.580Z"
+    },
+    {
       "id": 6,
       "postId": 2,
       "authorUid": "guest-1795162888980",
@@ -713,7 +878,8 @@
       "content": "Should require Google SSO.",
       "status": "approved",
       "moderatedBy": "auto_policy",
-      "createdAt": "2026-11-20T08:21:28.980Z"
+      "createdAt": "2026-11-20T08:21:28.980Z",
+      "parentId": null
     },
     {
       "id": 5,
@@ -725,7 +891,8 @@
       "content": "Platform update notes look great.",
       "status": "approved",
       "moderatedBy": "auto_policy",
-      "createdAt": "2026-11-20T08:21:28.968Z"
+      "createdAt": "2026-11-20T08:21:28.968Z",
+      "parentId": null
     },
     {
       "id": 4,
@@ -737,7 +904,8 @@
       "content": "Editorial lighting breakdown is spot on.",
       "status": "pending",
       "moderatedBy": "",
-      "createdAt": "2026-11-20T08:21:16.083Z"
+      "createdAt": "2026-11-20T08:21:16.083Z",
+      "parentId": null
     },
     {
       "id": 1,
@@ -749,7 +917,8 @@
       "content": "Penjelasan rasio jarak modifier 45 derajatnya sangat membantu untuk sesi lookbook minggu depan!",
       "status": "approved",
       "moderatedBy": "system",
-      "createdAt": "2026-11-17T09:15:00.000Z"
+      "createdAt": "2026-11-17T09:15:00.000Z",
+      "parentId": null
     },
     {
       "id": 2,
@@ -761,7 +930,8 @@
       "content": "Can confirm we got our Ubud gallery preview link within 36 hours via Google Drive CDN.",
       "status": "approved",
       "moderatedBy": "system",
-      "createdAt": "2026-11-18T14:00:00.000Z"
+      "createdAt": "2026-11-18T14:00:00.000Z",
+      "parentId": null
     },
     {
       "id": 3,
@@ -773,7 +943,204 @@
       "content": "Apakah studio Kemang juga menyediakan sewa tether station dan monitor Eizo untuk klien agensi?",
       "status": "pending",
       "moderatedBy": "",
-      "createdAt": "2026-11-19T18:20:00.000Z"
+      "createdAt": "2026-11-19T18:20:00.000Z",
+      "parentId": null
+    }
+  ],
+  "blogReactions": [
+    {
+      "id": 6,
+      "postId": 1,
+      "actorUid": "demo-sim-superadmin",
+      "reactionType": "helpful",
+      "createdAt": "2026-11-21T14:53:32.544Z"
+    },
+    {
+      "id": 1,
+      "postId": 1,
+      "actorUid": "seed-reader-1",
+      "reactionType": "helpful",
+      "createdAt": "2026-11-17T09:20:00.000Z"
+    },
+    {
+      "id": 2,
+      "postId": 1,
+      "actorUid": "seed-reader-2",
+      "reactionType": "like",
+      "createdAt": "2026-11-17T10:00:00.000Z"
+    },
+    {
+      "id": 3,
+      "postId": 2,
+      "actorUid": "seed-reader-1",
+      "reactionType": "clap",
+      "createdAt": "2026-11-18T14:05:00.000Z"
+    },
+    {
+      "id": 4,
+      "postId": 2,
+      "actorUid": "seed-reader-3",
+      "reactionType": "helpful",
+      "createdAt": "2026-11-18T15:10:00.000Z"
+    },
+    {
+      "id": 5,
+      "postId": 3,
+      "actorUid": "seed-reader-2",
+      "reactionType": "like",
+      "createdAt": "2026-11-15T08:00:00.000Z"
+    }
+  ],
+  "blogRatings": [
+    {
+      "id": 7,
+      "postId": 1,
+      "actorUid": "demo-sim-superadmin",
+      "actorName": "Root Architect (Super Admin)",
+      "rating": 5,
+      "createdAt": "2026-11-21T14:53:32.561Z"
+    },
+    {
+      "id": 1,
+      "postId": 1,
+      "actorUid": "seed-rater-1",
+      "actorName": "Siti R.",
+      "rating": 5,
+      "createdAt": "2026-11-17T09:30:00.000Z"
+    },
+    {
+      "id": 2,
+      "postId": 1,
+      "actorUid": "seed-rater-2",
+      "actorName": "Raka P.",
+      "rating": 5,
+      "createdAt": "2026-11-17T12:00:00.000Z"
+    },
+    {
+      "id": 3,
+      "postId": 1,
+      "actorUid": "seed-rater-3",
+      "actorName": "Budi H.",
+      "rating": 4,
+      "createdAt": "2026-11-18T09:00:00.000Z"
+    },
+    {
+      "id": 4,
+      "postId": 2,
+      "actorUid": "seed-rater-1",
+      "actorName": "Nadia K.",
+      "rating": 5,
+      "createdAt": "2026-11-18T14:20:00.000Z"
+    },
+    {
+      "id": 5,
+      "postId": 2,
+      "actorUid": "seed-rater-4",
+      "actorName": "Arif S.",
+      "rating": 5,
+      "createdAt": "2026-11-19T08:15:00.000Z"
+    },
+    {
+      "id": 6,
+      "postId": 3,
+      "actorUid": "seed-rater-2",
+      "actorName": "Clara T.",
+      "rating": 4,
+      "createdAt": "2026-11-15T10:00:00.000Z"
+    }
+  ],
+  "supportTickets": [
+    {
+      "id": 3,
+      "ticketCode": "TKT-2026-9440",
+      "merchantId": null,
+      "bookingCode": "",
+      "requesterUid": "demo-sim-superadmin",
+      "requesterName": "Root Architect (Super Admin)",
+      "requesterEmail": "superadmin.demo@lensastudio.id",
+      "subject": "Smoke Ticket Domain SSL",
+      "category": "domain_ssl",
+      "priority": "high",
+      "status": "open",
+      "createdAt": "2026-11-21T14:53:32.602Z",
+      "updatedAt": "2026-11-21T14:53:32.675Z"
+    },
+    {
+      "id": 1,
+      "ticketCode": "TKT-SEED-101",
+      "merchantId": 1,
+      "bookingCode": "LNS-2026-1041",
+      "requesterUid": "seed-customer-1",
+      "requesterName": "Nadia Kusuma",
+      "requesterEmail": "nadia.kusuma@example.com",
+      "subject": "Download ZIP resolution preference for Ubud wedding gallery",
+      "category": "cdn_drive",
+      "priority": "normal",
+      "status": "in_progress",
+      "createdAt": "2026-11-18T15:00:00.000Z",
+      "updatedAt": "2026-11-18T16:10:00.000Z"
+    },
+    {
+      "id": 2,
+      "ticketCode": "TKT-SEED-102",
+      "merchantId": 2,
+      "bookingCode": "",
+      "requesterUid": "seed-photographer-2",
+      "requesterName": "Damar Pradipta",
+      "requesterEmail": "damar@monoform.co.id",
+      "subject": "Verify ACME HTTP-01 TLS renewal on studio.monoform.co.id",
+      "category": "domain_ssl",
+      "priority": "high",
+      "status": "open",
+      "createdAt": "2026-11-19T16:30:00.000Z",
+      "updatedAt": "2026-11-19T16:30:00.000Z"
+    }
+  ],
+  "ticketMessages": [
+    {
+      "id": 1,
+      "ticketId": 1,
+      "senderUid": "seed-customer-1",
+      "senderName": "Nadia Kusuma",
+      "senderRole": "customer",
+      "message": "Hi team, is it possible to get both full print TIFF masters and web-compressed selects inside our Google Drive CDN folder?",
+      "createdAt": "2026-11-18T15:00:00.000Z"
+    },
+    {
+      "id": 2,
+      "ticketId": 1,
+      "senderUid": "seed-staff-tech",
+      "senderName": "Fajar Pratama (Tech Support)",
+      "senderRole": "staff",
+      "message": "Confirmed! We enabled a dual subfolder structure under LensaStudio_CDN_Public so print masters and quick-share web JPEGs are separated cleanly.",
+      "createdAt": "2026-11-18T16:10:00.000Z"
+    },
+    {
+      "id": 3,
+      "ticketId": 2,
+      "senderUid": "seed-photographer-2",
+      "senderName": "Damar Pradipta",
+      "senderRole": "merchant",
+      "message": "We updated our registrar DNS to edge.lensastudio.id and want confirmation before re-running Caddy TLS validation.",
+      "createdAt": "2026-11-19T16:30:00.000Z"
+    },
+    {
+      "id": 4,
+      "ticketId": 3,
+      "senderUid": "demo-sim-superadmin",
+      "senderName": "Root Architect (Super Admin)",
+      "senderRole": "super_admin",
+      "message": "Checking SSL setup",
+      "createdAt": "2026-11-21T14:53:32.602Z"
+    },
+    {
+      "id": 5,
+      "ticketId": 3,
+      "senderUid": "demo-sim-superadmin",
+      "senderName": "Root Architect (Super Admin)",
+      "senderRole": "super_admin",
+      "message": "Support reply check",
+      "createdAt": "2026-11-21T14:53:32.675Z"
     }
   ],
   "kycSubmissions": [

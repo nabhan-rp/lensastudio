@@ -170,6 +170,10 @@ export const platformSettings = pgTable('platform_settings', {
   kycConfigJson: text('kyc_config_json').notNull().default('{}'),
   blogConfigJson: text('blog_config_json').notNull().default('{}'),
   paymentConfigJson: text('payment_config_json').notNull().default('{}'),
+  aiConfigJson: text('ai_config_json').notNull().default('{}'),
+  analyticsConfigJson: text('analytics_config_json').notNull().default('{}'),
+  apiKeysJson: text('api_keys_json').notNull().default('[]'),
+  templateVisibilityMode: text('template_visibility_mode').notNull().default('auto'),
   updatedBy: text('updated_by').notNull().default('system'),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -242,6 +246,7 @@ export const blogComments = pgTable('blog_comments', {
   postId: integer('post_id')
     .references(() => blogPosts.id, { onDelete: 'cascade' })
     .notNull(),
+  parentId: integer('parent_id'),
   authorUid: text('author_uid').notNull().default('public'),
   authorName: text('author_name').notNull(),
   authorEmail: text('author_email').notNull().default(''),
@@ -249,6 +254,55 @@ export const blogComments = pgTable('blog_comments', {
   content: text('content').notNull(),
   status: text('status').notNull().default('approved'),
   moderatedBy: text('moderated_by').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const blogReactions = pgTable('blog_reactions', {
+  id: serial('id').primaryKey(),
+  postId: integer('post_id')
+    .references(() => blogPosts.id, { onDelete: 'cascade' })
+    .notNull(),
+  actorUid: text('actor_uid').notNull(),
+  reactionType: text('reaction_type').notNull().default('like'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const blogRatings = pgTable('blog_ratings', {
+  id: serial('id').primaryKey(),
+  postId: integer('post_id')
+    .references(() => blogPosts.id, { onDelete: 'cascade' })
+    .notNull(),
+  actorUid: text('actor_uid').notNull(),
+  actorName: text('actor_name').notNull().default('Reader'),
+  rating: integer('rating').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const supportTickets = pgTable('support_tickets', {
+  id: serial('id').primaryKey(),
+  ticketCode: text('ticket_code').notNull().unique(),
+  merchantId: integer('merchant_id'),
+  bookingCode: text('booking_code').notNull().default(''),
+  requesterUid: text('requester_uid').notNull(),
+  requesterName: text('requester_name').notNull(),
+  requesterEmail: text('requester_email').notNull(),
+  subject: text('subject').notNull(),
+  category: text('category').notNull().default('general'),
+  priority: text('priority').notNull().default('normal'),
+  status: text('status').notNull().default('open'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const ticketMessages = pgTable('ticket_messages', {
+  id: serial('id').primaryKey(),
+  ticketId: integer('ticket_id')
+    .references(() => supportTickets.id, { onDelete: 'cascade' })
+    .notNull(),
+  senderUid: text('sender_uid').notNull(),
+  senderName: text('sender_name').notNull(),
+  senderRole: text('sender_role').notNull().default('customer'),
+  message: text('message').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 

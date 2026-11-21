@@ -29,6 +29,8 @@ export const TRANSLATIONS: Record<
       packages: string;
       blog: string;
       dashboard: string;
+      support: string;
+      apiDocs: string;
       faq: string;
       bookNow: string;
     };
@@ -95,6 +97,8 @@ export const TRANSLATIONS: Record<
       packages: 'Paket',
       blog: 'Jurnal & Berita',
       dashboard: 'Dasbor',
+      support: 'Bantuan',
+      apiDocs: 'API v1',
       faq: 'FAQ',
       bookNow: 'Pesan Sesi',
     },
@@ -162,6 +166,8 @@ export const TRANSLATIONS: Record<
       packages: 'Packages',
       blog: 'Blog & News',
       dashboard: 'Dashboard',
+      support: 'Support',
+      apiDocs: 'API v1',
       faq: 'FAQ',
       bookNow: 'Book Session',
     },

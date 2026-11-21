@@ -171,3 +171,58 @@ export async function generateMoodboardImage(params: {
 
   throw new Error('Model returned no image data.');
 }
+
+export async function runGemmaFaqChat(params: {
+  question: string;
+  history: Array<{ role: 'user' | 'model'; text: string }>;
+  language: 'id' | 'en';
+  studioContext?: string;
+  detailed?: boolean;
+}) {
+  const ai = getGeminiClient();
+  // Explicitly use Gemma 4 instruction-tuned models via Google GenAI API
+  const model = params.detailed ? 'gemma-4-31b-it' : 'gemma-4-26b-a4b-it';
+
+  const systemGuide =
+    params.language === 'id'
+      ? `Anda adalah asisten FAQ resmi LensaStudio berbasis model Gemma 4. Jawab pertanyaan pelanggan secara ringkas, sopan, terstruktur, dan akurat mengenai pemesanan studio foto, pembayaran QRIS GoPay/Midtrans/Xendit/Stripe, sinkronisasi Google Calendar, pengiriman galeri Google Drive CDN, domain kustom, dan tiket dukungan.\nKonteks platform terkini:\n${params.studioContext || 'LensaStudio SaaS & Studio Fotografi'}`
+      : `You are the official LensaStudio FAQ Assistant powered by Gemma 4. Answer customer questions concisely, clearly, and accurately about studio photography bookings, QRIS GoPay/Midtrans/Xendit/Stripe payments, Google Calendar sync, Google Drive CDN delivery, custom domains, and support tickets.\nCurrent platform context:\n${params.studioContext || 'LensaStudio SaaS & Photography Studios'}`;
+
+  const contents = [
+    {
+      role: 'user' as const,
+      parts: [{ text: `[FAQ SYSTEM CONTEXT]\n${systemGuide}` }],
+    },
+    {
+      role: 'model' as const,
+      parts: [
+        {
+          text:
+            params.language === 'id'
+              ? 'Dipahami. Saya siap membantu menjawab pertanyaan FAQ pelanggan LensaStudio.'
+              : 'Understood. Ready to answer LensaStudio customer FAQ questions accurately.',
+        },
+      ],
+    },
+    ...params.history.slice(-8).map((item) => ({
+      role: item.role,
+      parts: [{ text: item.text }],
+    })),
+    {
+      role: 'user' as const,
+      parts: [{ text: params.question }],
+    },
+  ];
+
+  const response = await ai.models.generateContent({
+    model,
+    contents,
+  });
+
+  return {
+    text: response.text ?? '',
+    model,
+    engine: 'Gemma 4',
+  };
+}
+

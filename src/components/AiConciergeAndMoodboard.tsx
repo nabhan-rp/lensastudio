@@ -1,10 +1,11 @@
 import React from 'react';
-import { AppLanguage } from '../types/platform.ts';
+import { AiFeatureConfig, AppLanguage } from '../types/platform.ts';
 import { TRANSLATIONS } from '../i18n/translations.ts';
 import { ExternalLink, Image as ImageIcon, MessageSquare, Send, Sparkles } from 'lucide-react';
 
 interface AiConciergeAndMoodboardProps {
   language: AppLanguage;
+  aiConfig: AiFeatureConfig;
 }
 
 const ASPECT_RATIOS = ['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9', '21:9'] as const;
@@ -55,8 +56,13 @@ const FAQ_DATA: Record<AppLanguage, Array<{ q: string; a: string }>> = {
   ],
 };
 
-export const AiConciergeAndMoodboard: React.FC<AiConciergeAndMoodboardProps> = ({ language }) => {
+export const AiConciergeAndMoodboard: React.FC<AiConciergeAndMoodboardProps> = ({
+  language,
+  aiConfig,
+}) => {
   const t = TRANSLATIONS[language];
+  const moodboardAllowed = Boolean(aiConfig.globalAiEnabled && aiConfig.moodboardEnabled);
+  const conciergeAllowed = Boolean(aiConfig.globalAiEnabled && aiConfig.conciergeEnabled);
 
   // Moodboard state
   const [moodPrompt, setMoodPrompt] = React.useState(
@@ -154,10 +160,20 @@ export const AiConciergeAndMoodboard: React.FC<AiConciergeAndMoodboardProps> = (
 
   return (
     <section className="mx-auto max-w-[1360px] px-6 py-16 space-y-16 border-b border-[var(--border-hairline)]">
+      {!moodboardAllowed && !conciergeAllowed && (
+        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 text-xs text-[var(--text-muted)]">
+          {language === 'id'
+            ? 'Fitur asisten AI & Moodboard sedang dinonaktifkan oleh Administrator studio.'
+            : 'AI Photography Concierge and Moodboard Studio are currently turned off by the studio Administrator.'}
+        </div>
+      )}
+
       {/* Row 1: AI Moodboard Studio + AI Concierge Split */}
+      {(moodboardAllowed || conciergeAllowed) && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
         {/* Aspect-Ratio Moodboard Studio */}
-        <div className="lg:col-span-6 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 flex flex-col justify-between">
+        {moodboardAllowed && (
+        <div className={`${conciergeAllowed ? 'lg:col-span-6' : 'lg:col-span-12'} rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 flex flex-col justify-between`}>
           <div>
             <h2 className="font-editorial text-2xl font-semibold text-[var(--text-primary)]">
               {t.sections.moodboardTitle}
@@ -250,9 +266,11 @@ export const AiConciergeAndMoodboard: React.FC<AiConciergeAndMoodboardProps> = (
             )}
           </div>
         </div>
+        )}
 
         {/* Multi-Turn AI Photography Concierge */}
-        <div className="lg:col-span-6 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 flex flex-col justify-between">
+        {conciergeAllowed && (
+        <div className={`${moodboardAllowed ? 'lg:col-span-6' : 'lg:col-span-12'} rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 flex flex-col justify-between`}>
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-4">
             <div className="flex items-center gap-2">
               <MessageSquare className="w-4 h-4 text-[var(--accent-primary)]" />
@@ -350,7 +368,9 @@ export const AiConciergeAndMoodboard: React.FC<AiConciergeAndMoodboardProps> = (
             </div>
           </form>
         </div>
+        )}
       </div>
+      )}
 
       {/* Row 2: FAQ Section */}
       <div id="faq" className="pt-4">
