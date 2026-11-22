@@ -1,5 +1,6 @@
 import React from 'react';
 import { AiFeatureConfig, AppLanguage } from '../types/platform.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
 import { HelpCircle, LifeBuoy, MessageSquare, Send, X } from 'lucide-react';
 
 interface FloatingFaqGemmaWidgetProps {
@@ -97,13 +98,16 @@ export const FloatingFaqGemmaWidget: React.FC<FloatingFaqGemmaWidgetProps> = ({
           merchantId: merchantId || undefined,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Gemma 4 request failed');
+      const parsed = await safeParseJsonResponse<{ text?: string; model?: string; error?: string }>(res);
+      if (!res.ok || !parsed.data) {
+        throw new Error(parsed.errorMessage || 'Gemma 4 request failed');
+      }
+      const data = parsed.data;
       setMessages((prev) => [
         ...prev,
         {
           role: 'model',
-          text: data.text,
+          text: data.text || 'Unable to generate an answer.',
           modelUsed: data.model || (detailedMode ? 'gemma-4-31b-it' : 'gemma-4-26b-a4b-it'),
         },
       ]);

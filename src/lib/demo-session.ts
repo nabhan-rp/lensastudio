@@ -78,9 +78,9 @@ export const DEMO_ACCOUNT_PRESETS: DemoAccountPreset[] = [
 ];
 
 const DEMO_HMAC_SECRET =
-  process.env.DEMO_SESSION_SECRET ||
-  process.env.DRIVE_VAULT_SECRET ||
-  `lensastudio-demo-hmac-${process.cwd()}`;
+  (typeof process !== 'undefined' ? process.env?.DEMO_SESSION_SECRET : undefined) ||
+  (typeof process !== 'undefined' ? process.env?.DRIVE_VAULT_SECRET : undefined) ||
+  `lensastudio-demo-hmac-${typeof process !== 'undefined' && typeof process.cwd === 'function' ? process.cwd() : 'edge'}`;
 
 export interface DemoTokenPayload {
   uid: string;

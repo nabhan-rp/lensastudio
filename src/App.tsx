@@ -25,6 +25,7 @@ import {
   signInWithGoogleSSO,
   signOutGoogle,
 } from './lib/firebase.ts';
+import { safeParseJsonResponse } from './lib/safe-json.ts';
 import { TopBar } from './components/TopBar.tsx';
 import { PortfolioGallery, ResilientPhoto } from './components/PortfolioLightbox.tsx';
 import { BookingCheckoutModal } from './components/BookingCheckoutModal.tsx';
@@ -133,8 +134,11 @@ export default function App() {
           ? `/api/bootstrap?tenant_domain=${encodeURIComponent(domainParam)}`
           : '/api/bootstrap';
         const res = await fetch(url);
-        const payload = (await res.json()) as BootstrapPayload & { error?: string };
-        if (!res.ok) throw new Error(payload.error || 'Failed to load studio data');
+        const parsed = await safeParseJsonResponse<BootstrapPayload & { error?: string }>(res);
+        if (!res.ok || !parsed.data) {
+          throw new Error(parsed.errorMessage || 'Failed to load studio data');
+        }
+        const payload = parsed.data;
         setData(payload);
         setTenancyMode(payload.platformSettings.tenancyMode);
         setPrimaryMerchantId(payload.platformSettings.primaryMerchantId);
@@ -197,8 +201,10 @@ export default function App() {
           }),
         });
         if (res.ok) {
-          const json = await res.json();
-          setUser(json.user);
+          const parsed = await safeParseJsonResponse<{ user?: UserProfile }>(res);
+          if (parsed.data?.user) {
+            setUser(parsed.data.user);
+          }
         }
       } catch {
         // Keep UI interactive even if session sync fails
@@ -224,8 +230,10 @@ export default function App() {
         }),
       });
       if (res.ok) {
-        const json = await res.json();
-        setUser(json.user);
+        const parsed = await safeParseJsonResponse<{ user?: UserProfile }>(res);
+        if (parsed.data?.user) {
+          setUser(parsed.data.user);
+        }
       }
     } catch (err) {
       const cancelled = isFirebaseAuthCancellation(err);

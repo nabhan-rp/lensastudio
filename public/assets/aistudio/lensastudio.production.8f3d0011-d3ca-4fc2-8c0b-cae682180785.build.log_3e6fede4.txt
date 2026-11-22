@@ -1,0 +1,121 @@
+2026-11-22T03:39:18.782Z	Initializing build environment...
+2026-11-22T03:39:32.441Z	Success: Finished initializing build environment
+2026-11-22T03:39:33.740Z	Cloning repository...
+2026-11-22T03:39:35.797Z	Detected the following tools from environment: bun@1.4.4, nodejs@24.22.1
+2026-11-22T03:39:35.798Z	Restoring from dependencies cache
+2026-11-22T03:39:35.799Z	Restoring from build output cache
+2026-11-22T03:39:36.227Z	Installing project dependencies: bun install --frozen-lockfile
+2026-11-22T03:39:36.375Z	bun install v1.4.4 (38afee6c8)
+2026-11-22T03:39:40.634Z	
+2026-11-22T03:39:40.634Z	+ @types/express@4.17.25
+2026-11-22T03:39:40.634Z	+ @types/node@22.20.5
+2026-11-22T03:39:40.634Z	+ @types/react@19.3.0
+2026-11-22T03:39:40.634Z	+ @types/react-dom@19.3.0
+2026-11-22T03:39:40.634Z	+ autoprefixer@10.7.0
+2026-11-22T03:39:40.634Z	+ esbuild@0.25.12
+2026-11-22T03:39:40.634Z	+ tailwindcss@4.3.5
+2026-11-22T03:39:40.635Z	+ tsx@4.23.15
+2026-11-22T03:39:40.635Z	+ typescript@7.0.2
+2026-11-22T03:39:40.635Z	+ @google/genai@3.6.1
+2026-11-22T03:39:40.635Z	+ @tailwindcss/vite@4.3.5
+2026-11-22T03:39:40.635Z	+ @types/pdfkit@0.17.7
+2026-11-22T03:39:40.635Z	+ @types/pg@8.23.1
+2026-11-22T03:39:40.635Z	+ @types/qrcode@1.5.6
+2026-11-22T03:39:40.635Z	+ @vitejs/plugin-react@6.3.0
+2026-11-22T03:39:40.635Z	+ dotenv@17.4.2
+2026-11-22T03:39:40.635Z	+ drizzle-kit@0.31.11
+2026-11-22T03:39:40.635Z	+ drizzle-orm@0.45.4
+2026-11-22T03:39:40.635Z	+ express@4.22.3
+2026-11-22T03:39:40.635Z	+ firebase@13.4.0
+2026-11-22T03:39:40.635Z	+ firebase-admin@14.5.1
+2026-11-22T03:39:40.635Z	+ jszip@3.10.2
+2026-11-22T03:39:40.635Z	+ lucide-react@0.546.0
+2026-11-22T03:39:40.635Z	+ motion@12.43.0
+2026-11-22T03:39:40.635Z	+ pdfkit@0.21.0
+2026-11-22T03:39:40.635Z	+ pg@8.23.1
+2026-11-22T03:39:40.635Z	+ qrcode@1.5.4
+2026-11-22T03:39:40.636Z	+ react@19.3.1
+2026-11-22T03:39:40.636Z	+ react-dom@19.3.1
+2026-11-22T03:39:40.636Z	+ vite@8.3.8
+2026-11-22T03:39:40.636Z	
+2026-11-22T03:39:40.636Z	411 packages installed [4.29s]
+2026-11-22T03:39:40.636Z	
+2026-11-22T03:39:40.636Z	Blocked 2 postinstalls. Run `bun pm untrusted` for details.
+2026-11-22T03:39:40.880Z	Executing user build command: bun run build
+2026-11-22T03:39:40.952Z	$ vite build
+2026-11-22T03:39:41.426Z	(!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+2026-11-22T03:39:41.426Z	  - `__dirname` (vite.config.ts:22:40). Use `import.meta.dirname` instead
+2026-11-22T03:39:41.426Z	Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+2026-11-22T03:39:41.441Z	vite v8.3.8 building client environment for production...
+2026-11-22T03:39:41.456Z	transforming...
+2026-11-22T03:39:41.815Z	✓ 1706 modules transformed.
+2026-11-22T03:39:41.886Z	rendering chunks...
+2026-11-22T03:39:42.049Z	computing gzip size...
+2026-11-22T03:39:42.060Z	dist/index.html                   2.08 kB │ gzip:   0.79 kB
+2026-11-22T03:39:42.061Z	dist/assets/index-BT9AjUjj.css   57.48 kB │ gzip:   9.95 kB
+2026-11-22T03:39:42.065Z	dist/assets/index-CkNgKdZW.js   843.95 kB │ gzip: 206.23 kB
+2026-11-22T03:39:42.065Z	
+2026-11-22T03:39:42.065Z	[plugin builtin:vite-reporter] 
+2026-11-22T03:39:42.065Z	(!) Some chunks are larger than 500 kB after minification. Consider:
+2026-11-22T03:39:42.065Z	- Using dynamic import() to code-split the application
+2026-11-22T03:39:42.066Z	- Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+2026-11-22T03:39:42.066Z	- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+2026-11-22T03:39:42.069Z	✓ built in 624ms
+2026-11-22T03:39:42.136Z	Success: Build command completed
+2026-11-22T03:39:42.450Z	Executing user deploy command: npx wrangler deploy
+2026-11-22T03:39:43.712Z	npm warn exec The following package was not found and will be installed: wrangler@4.166.0
+2026-11-22T03:39:52.424Z	npm warn deprecated node-domexception@1.0.0: Use your platform's native DOMException instead
+2026-11-22T03:39:57.572Z	
+2026-11-22T03:39:57.572Z	 ⛅️ wrangler 4.166.0
+2026-11-22T03:39:57.572Z	────────────────────
+2026-11-22T03:39:57.681Z	▲ [WARNING] Failed to match Worker name. Your config file is using the Worker name "lensastudio-edge", but the CI system expected "lensastudio". Overriding using the CI provided Worker name. Workers Builds connected builds will attempt to open a pull request to resolve this config name mismatch.
+2026-11-22T03:39:57.681Z	
+2026-11-22T03:39:57.681Z	
+2026-11-22T03:39:59.744Z	🌀 Building list of assets...
+2026-11-22T03:39:59.745Z	✨ Read 17 files from the assets directory /opt/buildhome/repo/dist
+2026-11-22T03:39:59.816Z	🌀 Starting asset upload...
+2026-11-22T03:40:01.693Z	🌀 Found 12 new or modified static assets to upload. Proceeding with upload...
+2026-11-22T03:40:01.694Z	+ /index.html
+2026-11-22T03:40:01.694Z	+ /src/assets/images/avatar_studio_lead_1795157744975.jpg
+2026-11-22T03:40:01.694Z	+ /src/assets/images/portfolio_fashion_monochrome_1795157744766.jpg
+2026-11-22T03:40:01.694Z	+ /src/assets/images/hero_editorial_studio_1795157744580.jpg
+2026-11-22T03:40:01.694Z	+ /assets/index-BT9AjUjj.css
+2026-11-22T03:40:01.694Z	+ /src/assets/images/portfolio_commercial_watch_1795157744187.jpg
+2026-11-22T03:40:01.694Z	+ /assets/index-CkNgKdZW.js
+2026-11-22T03:40:01.698Z	+ /src/assets/images/portfolio_wedding_bali_1795157743863.jpg
+2026-11-22T03:40:01.698Z	+ /assets/aistudio/Screenshot_2026-11-20-16-40-41-216_com.android.chrome_27c53b58.jpg
+2026-11-22T03:40:01.698Z	+ /src/assets/images/blog_heritage_archival_1795162238667.jpg
+2026-11-22T03:40:01.698Z	+ /src/assets/images/blog_lighting_editorial_1795162239941.jpg
+2026-11-22T03:40:01.698Z	+ /src/assets/images/portfolio_architecture_jakarta_1795157745347.jpg
+2026-11-22T03:40:04.673Z	Uploaded 4 of 12 assets
+2026-11-22T03:40:04.779Z	Uploaded 8 of 12 assets
+2026-11-22T03:40:04.948Z	Uploaded 12 of 12 assets
+2026-11-22T03:40:04.948Z	✨ Success! Uploaded 12 files (3.25 sec)
+2026-11-22T03:40:04.948Z	
+2026-11-22T03:40:04.977Z	Total Upload: 19.36 KiB / gzip: 4.88 KiB
+2026-11-22T03:40:09.104Z	Worker Startup Time: 3 ms
+2026-11-22T03:40:09.104Z	Your Worker has access to the following bindings:
+2026-11-22T03:40:09.105Z	Binding            Resource      
+2026-11-22T03:40:09.105Z	env.ASSETS         Assets        
+2026-11-22T03:40:09.105Z	
+2026-11-22T03:40:09.105Z	Uploaded lensastudio (10.00 sec)
+2026-11-22T03:40:10.556Z	▲ [WARNING] Because 'workers_dev' is not in your wrangler.toml, it will be enabled for this deployment by default.
+2026-11-22T03:40:10.556Z	
+2026-11-22T03:40:10.557Z	  To override this setting, you can disable workers.dev by explicitly setting 'workers_dev = false' in your wrangler.toml.
+2026-11-22T03:40:10.557Z	
+2026-11-22T03:40:10.557Z	
+2026-11-22T03:40:10.558Z	▲ [WARNING] Because your 'workers.dev' route is enabled and your 'preview_urls' setting is not in your wrangler.toml, Preview URLs will be enabled for this deployment by default.
+2026-11-22T03:40:10.558Z	
+2026-11-22T03:40:10.558Z	  To override this setting, you can disable Preview URLs by explicitly setting 'preview_urls = false' in your wrangler.toml.
+2026-11-22T03:40:10.558Z	
+2026-11-22T03:40:10.558Z	
+2026-11-22T03:40:10.558Z	Deployed lensastudio triggers (1.45 sec)
+2026-11-22T03:40:10.558Z	  https://lensastudio.nabhanrp.workers.dev
+2026-11-22T03:40:10.558Z	Current Version ID: 784bcef9-1c6a-43a2-8b45-4bd51960e4b8
+2026-11-22T03:40:10.560Z	
+2026-11-22T03:40:10.560Z	Cloudflare collects anonymous telemetry about your usage of Wrangler. Learn more at https://github.com/cloudflare/workers-sdk/tree/main/packages/wrangler/telemetry.md
+2026-11-22T03:40:10.708Z	Success: Deploy command completed
+2026-11-22T03:40:10.711Z	Uploading to dependency cache
+2026-11-22T03:40:10.717Z	Skipping build output cache as it's not supported for your project
+2026-11-22T03:40:16.185Z	Success: Dependencies uploaded to build cache.
+2026-11-22T03:40:16.393Z	✨ Success! Build completed.

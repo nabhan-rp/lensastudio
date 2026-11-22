@@ -8,7 +8,8 @@
 - `netlify.toml` builds `dist/` via `npm run build` and routes API traffic through `netlify/functions/api.ts`.
 
 ## 3. Cloudflare Workers / Containers
-- `wrangler.toml` serves static `dist/` via Cloudflare Assets and delegates `/api/*` + `/sitemap.xml` through `src/serverless/cloudflare-worker.ts` (set `ORIGIN_URL` secret to your Node/Container origin or Cloud Run URL).
+- `wrangler.toml` serves static `dist/` via Cloudflare Assets (`single-page-application` fallback + `run_worker_first`) and handles `/api/*`, `/sitemap.xml`, and `/robots.txt` via `src/serverless/cloudflare-worker.ts`.
+- Works out of the box on `*.workers.dev` with a built-in Edge Demo API (`INITIAL_SEED` + EMVCo QRIS + tickets + blog). Optionally configure `ORIGIN_URL` (Cloud Run / Node backend URL) and/or `GEMINI_API_KEY` in Cloudflare Worker Secrets for PostgreSQL persistence and full AI capabilities.
 
 ## 4. AWS Lambda / Self-Hosted Node
 - Build the frontend (`npm run build`), then run `npm start` (`node server.ts`) behind NGINX, Cloud Run, or AWS Lambda Web Adapter using `src/serverless/aws-lambda.ts`.

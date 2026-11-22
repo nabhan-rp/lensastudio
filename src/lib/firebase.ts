@@ -34,9 +34,6 @@ export const WORKSPACE_SCOPES = [
   ...DRIVE_BACKUP_SCOPES,
   'https://www.googleapis.com/auth/gmail.send',
   'https://www.googleapis.com/auth/tasks',
-  'https://www.googleapis.com/auth/forms.body.readonly',
-  'https://www.googleapis.com/auth/chat.messages.create',
-  'https://www.googleapis.com/auth/contacts.readonly',
 ];
 
 const CDN_ONLY_SCOPES = [...DRIVE_BACKUP_SCOPES];

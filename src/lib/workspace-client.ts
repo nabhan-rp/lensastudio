@@ -150,22 +150,3 @@ export async function createPhotographerTaskChecklist(params: {
   }
   return res.json();
 }
-
-export async function searchStudioContacts(query: string): Promise<Array<{ name: string; email: string }>> {
-  const token = requireToken();
-  const res = await fetch(
-    `https://people.googleapis.com/v1/people:searchContacts?query=${encodeURIComponent(query)}&readMask=names,emailAddresses`,
-    {
-      headers: { Authorization: `Bearer ${token}` },
-    }
-  );
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err?.error?.message || 'Google Contacts search failed');
-  }
-  const data = await res.json();
-  return (data?.results ?? []).map((r: any) => ({
-    name: r?.person?.names?.[0]?.displayName || 'Contact',
-    email: r?.person?.emailAddresses?.[0]?.value || '',
-  }));
-}

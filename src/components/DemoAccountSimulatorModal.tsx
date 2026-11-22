@@ -1,6 +1,7 @@
 import React from 'react';
 import { AppLanguage, UserProfile, UserRole } from '../types/platform.ts';
 import { setDemoSession } from '../lib/firebase.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
 import { UserCheck, X } from 'lucide-react';
 
 interface DemoPreset {
@@ -39,7 +40,18 @@ export const DemoAccountSimulatorModal: React.FC<DemoAccountSimulatorModalProps>
     setLoading(true);
     setError('');
     fetch('/api/auth/demo-presets')
-      .then((r) => r.json())
+      .then(async (r) => {
+        const parsed = await safeParseJsonResponse<{
+          available?: boolean;
+          mode?: string;
+          presets?: DemoPreset[];
+          error?: string;
+        }>(r);
+        if (!r.ok || !parsed.data) {
+          throw new Error(parsed.errorMessage || 'Failed to load demo presets');
+        }
+        return parsed.data;
+      })
       .then((data) => {
         setEnvMode(data.mode || 'demo');
         setPresets(data.presets || []);
@@ -66,10 +78,16 @@ export const DemoAccountSimulatorModal: React.FC<DemoAccountSimulatorModalProps>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ presetKey: preset.key }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Demo login blocked');
-      setDemoSession(data.token, data.user);
-      onLoggedIn(data.user);
+      const parsed = await safeParseJsonResponse<{
+        token: string;
+        user: UserProfile;
+        error?: string;
+      }>(res);
+      if (!res.ok || !parsed.data) {
+        throw new Error(parsed.errorMessage || 'Demo login blocked');
+      }
+      setDemoSession(parsed.data.token, parsed.data.user);
+      onLoggedIn(parsed.data.user);
       onClose();
     } catch (err: any) {
       setError(err.message);
