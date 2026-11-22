@@ -18,6 +18,7 @@ import {
   getRoleCapabilities,
 } from '../lib/rbac.ts';
 import { getFirebaseIdToken } from '../lib/firebase.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
 import {
   Check,
   Fingerprint,
@@ -92,9 +93,9 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
 
   React.useEffect(() => {
     fetch('/api/kyc/providers')
-      .then((r) => r.json())
-      .then((json) => {
-        if (Array.isArray(json.providers)) setProviders(json.providers);
+      .then((r) => safeParseJsonResponse<{ providers?: KycProviderMeta[] }>(r))
+      .then(({ data }) => {
+        if (Array.isArray(data?.providers)) setProviders(data.providers);
       })
       .catch(() => {});
   }, []);
@@ -145,8 +146,8 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
         },
         body: JSON.stringify(payload),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to save KYC governance');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to save KYC governance');
       onNotifyOk(label);
       await onRefreshData();
     } catch (err: any) {
@@ -165,8 +166,8 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
         },
         body: JSON.stringify(payload),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to save blog comment governance');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to save blog comment governance');
       onNotifyOk(label);
       await onRefreshData();
     } catch (err: any) {
@@ -194,8 +195,8 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
           merchantId: kycMerchantId ? Number(kycMerchantId) : null,
         }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'e-KYC submission failed');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'e-KYC submission failed');
       setKycIdNumber('');
       onNotifyOk(
         `e-KYC submitted via ${kycProvider.toUpperCase()} · Applicant ID: ${json.submission?.applicantId}`
@@ -219,8 +220,8 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
         },
         body: JSON.stringify({ status }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'KYC review update failed');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'KYC review update failed');
       onNotifyOk(`KYC submission #${id} marked ${status.toUpperCase()}.`);
       await onRefreshData();
     } catch (err: any) {
@@ -239,8 +240,8 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
           providerEvent: `${sub.provider}.verification.completed`,
         }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Webhook delivery failed');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Webhook delivery failed');
       onNotifyOk(`Webhook callback processed for ${sub.applicantId} -> verified.`);
       await onRefreshData();
     } catch (err: any) {
@@ -264,8 +265,8 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
         },
         body: JSON.stringify({ role, staffDepartment, assignedMerchantId }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to update RBAC user assignment');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to update RBAC user assignment');
       onUserRoleUpdated(json.user);
       onNotifyOk(`RBAC updated for ${json.user.email} -> ${role}${staffDepartment ? `/${staffDepartment}` : ''}`);
       await onRefreshData();
@@ -385,7 +386,9 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
                         : 'text-[var(--text-muted)]'
                     }
                   >
-                    {p.configured ? 'ENV LIVE' : `SANDBOX (${p.envSecretNames.join(' + ')})`}
+                    {p.configured
+                      ? 'ENV LIVE'
+                      : `SANDBOX (${(Array.isArray(p.envSecretNames) ? p.envSecretNames : ['SERVER_ENV']).join(' + ')})`}
                   </span>
                 </div>
               ))}
@@ -615,7 +618,7 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
                     <td className="px-4 py-3">
                       <div className="font-medium text-[var(--text-primary)]">{sub.fullName}</div>
                       <div className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
-                        {sub.applicantId} · {sub.documentType.toUpperCase()} {sub.maskedIdNumber}
+                        {sub.applicantId} · {String(sub.documentType || 'ktp').toUpperCase()} {sub.maskedIdNumber}
                       </div>
                     </td>
                     <td className="px-4 py-3 font-mono-tabular">
@@ -702,10 +705,10 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
                 {r}
               </div>
               <div className="font-medium text-[var(--text-primary)]">
-                {language === 'id' ? ROLE_META[r].labelId : ROLE_META[r].labelEn}
+                {language === 'id' ? ROLE_META[r]?.labelId || r : ROLE_META[r]?.labelEn || r}
               </div>
               <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
-                {language === 'id' ? ROLE_META[r].scopeId : ROLE_META[r].scopeEn}
+                {language === 'id' ? ROLE_META[r]?.scopeId || '' : ROLE_META[r]?.scopeEn || ''}
               </p>
             </div>
           ))}
@@ -782,7 +785,7 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
                         <option value="">None</option>
                         {ALL_STAFF_DEPARTMENTS.map((dep) => (
                           <option key={dep} value={dep}>
-                            {DEPARTMENT_META[dep].labelEn}
+                            {DEPARTMENT_META[dep]?.labelEn || dep}
                           </option>
                         ))}
                       </select>

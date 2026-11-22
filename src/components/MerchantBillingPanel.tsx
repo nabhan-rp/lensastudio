@@ -8,6 +8,7 @@ import {
   MerchantSubscriptionConfig,
 } from '../types/platform.ts';
 import { getFirebaseIdToken } from '../lib/firebase.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
 import { formatCurrency } from '../i18n/translations.ts';
 import {
   CheckCircle2,
@@ -66,8 +67,8 @@ export const MerchantBillingPanel: React.FC<MerchantBillingPanelProps> = ({
       const res = await fetch(`/api/billing/merchants?month=${encodeURIComponent(month)}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to load merchant billing');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to load merchant billing');
       setServiceMode(json.serviceMode || 'b2b');
       setSummaries(Array.isArray(json.summaries) ? json.summaries : []);
       setInvoices(Array.isArray(json.invoices) ? json.invoices : []);
@@ -105,8 +106,8 @@ export const MerchantBillingPanel: React.FC<MerchantBillingPanelProps> = ({
         },
         body: JSON.stringify({ serviceMode: nextMode }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to update billing posture');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to update billing posture');
       setServiceMode(json.serviceMode);
       onNotifyOk(`Platform billing service mode set to ${String(json.serviceMode).toUpperCase()}.`);
       await loadBilling();
@@ -137,8 +138,8 @@ export const MerchantBillingPanel: React.FC<MerchantBillingPanelProps> = ({
         },
         body: JSON.stringify(sub),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to update plan');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to update plan');
       onNotifyOk(`Saved billing model (${sub.billingModel}) for merchant #${sub.merchantId}.`);
       await loadBilling();
       await onRefreshData();
@@ -161,8 +162,8 @@ export const MerchantBillingPanel: React.FC<MerchantBillingPanelProps> = ({
         },
         body: JSON.stringify({ month, merchantId, notifyWhatsapp }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to generate usage invoices');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to generate usage invoices');
       onNotifyOk(
         `Generated ${json.generated?.length || 0} SaaS usage invoice(s) for period ${month}.`
       );
@@ -183,8 +184,8 @@ export const MerchantBillingPanel: React.FC<MerchantBillingPanelProps> = ({
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to mark invoice paid');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to mark invoice paid');
       onNotifyOk(`SaaS Usage Invoice ${invoiceId} settled.`);
       await loadBilling();
       await onRefreshData();

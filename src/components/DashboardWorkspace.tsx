@@ -314,13 +314,13 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
         const res = await fetch('/api/users', {
           headers: { Authorization: `Bearer ${token}` },
         });
-        if (res.ok) {
-          const data = await res.json();
-          setUsersList(data.users || []);
-        }
-      });
-    }
-  }, [user, activeRoleTab]);
+          if (res.ok) {
+            const { data } = await safeParseJsonResponse<any>(res);
+            setUsersList(data?.users || []);
+          }
+        }).catch(() => {});
+      }
+    }, [user, activeRoleTab]);
 
   const notifyOk = (msg: string) => {
     setErrorMsg('');
@@ -390,8 +390,8 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
           deliverables: ['Color-Graded High-Res Gallery', 'Google Drive & CDN Backup'],
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to add package');
+      const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Failed to add package');
       setNewPkgTitle('');
       setNewPkgDesc('');
       notifyOk(language === 'id' ? 'Paket baru berhasil ditambahkan.' : 'New package created.');
@@ -416,8 +416,8 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
         },
         body: JSON.stringify({ status, ...(deliveryDriveUrl ? { deliveryDriveUrl } : {}) }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update booking');
+      const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Failed to update booking');
       notifyOk(`Booking ${booking.bookingCode} updated -> ${status}`);
       await onRefreshData();
     } catch (err: any) {
@@ -439,8 +439,8 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
         },
         body: JSON.stringify(updates),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update booking');
+      const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Failed to update booking');
       notifyOk(
         `Quick Edit saved for ${booking.bookingCode}${
           updates.sessionDate ? ` (${updates.sessionDate})` : ''
@@ -470,8 +470,8 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
         locationName: merchant?.city || 'Jakarta',
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to publish portfolio entry');
+    const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+    if (!res.ok || !data) throw new Error(errorMessage || 'Failed to publish portfolio entry');
   };
 
   const handleSavePlatformSettings = async (payload: Record<string, any>, successLabel: string) => {
@@ -485,8 +485,8 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
         },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Settings save failed');
+      const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Settings save failed');
       notifyOk(successLabel);
       await onRefreshData();
     } catch (err: any) {
@@ -768,6 +768,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
         </div>
       )}
 
+      <PanelErrorBoundary key={`role-${activeRoleTab}`} fallbackTitle={`Dashboard (${activeRoleTab}) Recovery`}>
       {/* ==================== 1. CUSTOMER DASHBOARD ==================== */}
       {activeRoleTab === 'customer' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
@@ -1342,6 +1343,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
             </button>
           </div>
 
+          <PanelErrorBoundary key={`admin-${adminSubTab}`} fallbackTitle={`Admin Panel (${adminSubTab.toUpperCase()}) Recovery`}>
           {/* Super-Admin: Merchant SaaS Billing & Usage Invoicing Portal */}
           {adminSubTab === 'billing' && (
             <MerchantBillingPanel
@@ -2389,8 +2391,10 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
               </div>
             </div>
           )}
+          </PanelErrorBoundary>
         </div>
       )}
+      </PanelErrorBoundary>
 
       <InvoicePreviewModal
         booking={previewInvoiceBooking}

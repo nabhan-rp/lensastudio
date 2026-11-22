@@ -7,6 +7,7 @@ import {
   TenantDomain,
 } from '../types/platform.ts';
 import { getFirebaseIdToken } from '../lib/firebase.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
 import {
   AlertCircle,
   CheckCircle2,
@@ -95,8 +96,8 @@ export const CustomDomainPanel: React.FC<CustomDomainPanelProps> = ({
           isPrimary: true,
         }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to register custom domain');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to register custom domain');
       setNewDomain('');
       setExpandedSnapshotId(json.domain?.id || null);
       onNotifyOk(
@@ -120,8 +121,8 @@ export const CustomDomainPanel: React.FC<CustomDomainPanelProps> = ({
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'DNS/SSL diagnostics failed');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'DNS/SSL diagnostics failed');
       setExpandedSnapshotId(domain.id);
       onNotifyOk(
         `Diagnostics complete for ${domain.domain}: DNS=${json.domain?.dnsStatus}, SSL=${json.domain?.sslStatus} (${json.newErrors?.length || 0} log entries).`
@@ -140,8 +141,8 @@ export const CustomDomainPanel: React.FC<CustomDomainPanelProps> = ({
       const res = await fetch(`/api/domains/${domain.id}/proxy-config`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to generate proxy config');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to generate proxy config');
       setProxyModal(json);
     } catch (err: any) {
       onNotifyErr(err.message);
@@ -155,8 +156,8 @@ export const CustomDomainPanel: React.FC<CustomDomainPanelProps> = ({
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to delete domain');
+      const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !json) throw new Error(errorMessage || 'Failed to delete domain');
       onNotifyOk(`Removed custom domain ${domain.domain}`);
       await onRefreshData();
     } catch (err: any) {

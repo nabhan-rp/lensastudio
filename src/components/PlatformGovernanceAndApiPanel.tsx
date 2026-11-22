@@ -10,6 +10,7 @@ import {
   TemplateVisibilityMode,
 } from '../types/platform.ts';
 import { getFirebaseIdToken } from '../lib/firebase.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
 import {
   BarChart3,
   Bot,
@@ -118,8 +119,8 @@ export const PlatformGovernanceAndApiPanel: React.FC<PlatformGovernanceAndApiPan
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
-        const data = await res.json();
-        setApiKeys(data.keys || []);
+        const { data } = await safeParseJsonResponse<any>(res);
+        setApiKeys(data?.keys || []);
       }
     } catch {
       // Ignore if unauthenticated
@@ -143,8 +144,8 @@ export const PlatformGovernanceAndApiPanel: React.FC<PlatformGovernanceAndApiPan
         },
         body: JSON.stringify(next),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update AI settings');
+      const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Failed to update AI settings');
       setAiCfg(data.aiConfig);
       onNotifyOk(
         data.aiConfig.globalAiEnabled
@@ -179,8 +180,8 @@ export const PlatformGovernanceAndApiPanel: React.FC<PlatformGovernanceAndApiPan
           tenantAiEnabled: val === 'inherit' ? 'inherit' : val === 'on',
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update merchant AI override');
+      const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Failed to update merchant AI override');
       setAiCfg(data.aiConfig);
       onNotifyOk(`Updated AI override for studio #${overrideMerchantId}.`);
       await onRefreshData();
@@ -205,8 +206,8 @@ export const PlatformGovernanceAndApiPanel: React.FC<PlatformGovernanceAndApiPan
         },
         body: JSON.stringify({ templateVisibilityMode: mode }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update template mode');
+      const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Failed to update template mode');
       onNotifyOk(`Template visibility policy saved: ${mode}.`);
       await onRefreshData();
     } catch (err: any) {
@@ -230,8 +231,8 @@ export const PlatformGovernanceAndApiPanel: React.FC<PlatformGovernanceAndApiPan
         },
         body: JSON.stringify({ analyticsConfigJson: JSON.stringify(analyticsCfg) }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to save analytics settings');
+      const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Failed to save analytics settings');
       onNotifyOk(
         isId ? 'Integrasi Analytics eksternal disimpan.' : 'External analytics integrations saved.'
       );
@@ -260,8 +261,8 @@ export const PlatformGovernanceAndApiPanel: React.FC<PlatformGovernanceAndApiPan
           scopes: ['read:studios', 'read:packages', 'read:portfolio', 'read:blog'],
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to create API key');
+      const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Failed to create API key');
       setRevealedSecret(data.rawSecretKey || '');
       setNewKeyLabel('');
       await loadApiKeys();
@@ -281,8 +282,8 @@ export const PlatformGovernanceAndApiPanel: React.FC<PlatformGovernanceAndApiPan
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Revoke failed');
+      const { data, errorMessage } = await safeParseJsonResponse<any>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Revoke failed');
       await loadApiKeys();
       onNotifyOk('API key revoked.');
     } catch (err: any) {
@@ -672,7 +673,7 @@ export const PlatformGovernanceAndApiPanel: React.FC<PlatformGovernanceAndApiPan
                     <td className="px-4 py-2.5 font-sans font-medium">{k.label}</td>
                     <td className="px-4 py-2.5">{k.prefix}...</td>
                     <td className="px-4 py-2.5 text-[11px] text-[var(--text-muted)]">
-                      {k.scopes.join(', ')}
+                      {(k.scopes || []).join(', ')}
                     </td>
                     <td className="px-4 py-2.5">
                       {k.revoked ? (

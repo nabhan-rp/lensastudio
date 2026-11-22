@@ -721,10 +721,11 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     if (body.defaultCommentPolicy) current.defaultCommentPolicy = body.defaultCommentPolicy;
     if (body.merchantId !== undefined) {
       current.tenantOverrides = current.tenantOverrides || {};
-      if (!body.policy || body.policy === 'inherit') {
+      const nextPolicy = body.tenantPolicy ?? body.policy;
+      if (!nextPolicy || nextPolicy === 'inherit' || nextPolicy === 'inherit_default') {
         delete current.tenantOverrides[String(body.merchantId)];
       } else {
-        current.tenantOverrides[String(body.merchantId)] = body.policy;
+        current.tenantOverrides[String(body.merchantId)] = nextPolicy;
       }
     }
     store.platformSettings.blogConfigJson = JSON.stringify(current);
@@ -751,10 +752,11 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     }
     if (body.merchantId !== undefined) {
       current.tenantOverrides = current.tenantOverrides || {};
-      if (!body.provider || body.provider === 'inherit') {
+      const nextProvider = body.tenantProvider ?? body.provider;
+      if (!nextProvider || nextProvider === 'inherit' || nextProvider === 'inherit_default') {
         delete current.tenantOverrides[String(body.merchantId)];
       } else {
-        current.tenantOverrides[String(body.merchantId)] = body.provider;
+        current.tenantOverrides[String(body.merchantId)] = nextProvider;
       }
     }
     store.platformSettings.kycConfigJson = JSON.stringify(current);
@@ -1331,7 +1333,7 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
       generated.push(inv);
     }
     saveEdgeBillingConfig(store, cfg);
-    return jsonResponse({ invoices: generated, totalGenerated: generated.length });
+    return jsonResponse({ generated, invoices: generated, totalGenerated: generated.length });
   }
 
   const billingPayMatch = path.match(/^\/api\/billing\/invoices\/([^/]+)\/pay$/);
@@ -1436,8 +1438,8 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     if (!rec) return jsonResponse({ error: 'Domain not found' }, 404);
     return jsonResponse({
       domain: rec.domain,
-      caddyfile: `${rec.domain} {\n  reverse_proxy localhost:3000\n}`,
-      nginx: `server {\n  server_name ${rec.domain};\n  location / {\n    proxy_pass http://127.0.0.1:3000;\n    proxy_set_header Host $host;\n  }\n}`,
+      caddyConfig: `${rec.domain} {\n  reverse_proxy 127.0.0.1:3000\n}`,
+      nginxConfig: `server {\n  listen 80;\n  server_name ${rec.domain};\n  location / {\n    proxy_pass http://127.0.0.1:3000;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-Proto $scheme;\n  }\n}`,
     });
   }
 
@@ -1452,11 +1454,56 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
   if (method === 'GET' && path === '/api/kyc/providers') {
     return jsonResponse({
       providers: [
-        { id: 'verihubs', name: 'Verihubs e-KYC Indonesia', region: 'Indonesia', capabilities: ['KTP OCR', 'Dukcapil NIK Match'], configured: false },
-        { id: 'vida', name: 'VIDA Digital Identity (PSrE)', region: 'Indonesia', capabilities: ['Biometric Liveness', 'Dukcapil e-KYC'], configured: false },
-        { id: 'sumsub', name: 'Sumsub Global KYC / KYB', region: 'Global', capabilities: ['Passport / ID OCR', 'AML Screening'], configured: false },
-        { id: 'stripe_identity', name: 'Stripe Identity Verification', region: 'Global', capabilities: ['ID Capture', 'Selfie Match'], configured: false },
-        { id: 'persona', name: 'Persona Identity Platform', region: 'Global', capabilities: ['Inquiry Flows'], configured: false },
+        {
+          id: 'verihubs',
+          name: 'Verihubs e-KYC Indonesia',
+          region: 'Indonesia (OJK / Dukcapil NIK)',
+          capabilities: ['KTP OCR', 'Dukcapil NIK Match', 'Face Biometric', 'Liveness Detection'],
+          apiEndpoint: 'https://api.verihubs.com/v1/ktp/verify',
+          webhookHeader: 'x-verihubs-signature',
+          envSecretNames: ['VERIHUBS_APP_ID', 'VERIHUBS_API_KEY'],
+          configured: false,
+        },
+        {
+          id: 'vida',
+          name: 'VIDA Digital Identity (PSrE)',
+          region: 'Indonesia (OJK & Komdigi PSrE)',
+          capabilities: ['Biometric Liveness', 'Dukcapil e-KYC', 'Certified Digital Signature'],
+          apiEndpoint: 'https://api.vida.id/v1/ekyc/verify',
+          webhookHeader: 'x-vida-signature',
+          envSecretNames: ['VIDA_CLIENT_ID', 'VIDA_CLIENT_SECRET'],
+          configured: false,
+        },
+        {
+          id: 'sumsub',
+          name: 'Sumsub Global KYC / KYB',
+          region: 'Global (190+ Countries + ID NIK)',
+          capabilities: ['Passport / ID OCR', 'AML Screening', 'Business KYB', 'Liveness 3D'],
+          apiEndpoint: 'https://api.sumsub.com/resources/applicants',
+          webhookHeader: 'x-payload-digest',
+          envSecretNames: ['SUMSUB_APP_TOKEN', 'SUMSUB_SECRET_KEY'],
+          configured: false,
+        },
+        {
+          id: 'stripe_identity',
+          name: 'Stripe Identity Verification',
+          region: 'Global (Stripe Network)',
+          capabilities: ['Government ID Capture', 'Selfie Match', 'SSN/ID Check'],
+          apiEndpoint: 'https://api.stripe.com/v1/identity/verification_sessions',
+          webhookHeader: 'stripe-signature',
+          envSecretNames: ['STRIPE_SECRET_KEY'],
+          configured: false,
+        },
+        {
+          id: 'persona',
+          name: 'Persona Identity Platform',
+          region: 'Global (Custom Orchestration)',
+          capabilities: ['Inquiry Flows', 'Document + Database Checks', 'Watchlist Screening'],
+          apiEndpoint: 'https://withpersona.com/api/v1/inquiries',
+          webhookHeader: 'persona-signature',
+          envSecretNames: ['PERSONA_API_KEY'],
+          configured: false,
+        },
       ],
     });
   }
@@ -1626,6 +1673,36 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     return jsonResponse({
       status: { linked: false, authMode: 'none', linkedCdnEmail: '', linkedAt: '', isPersistent: false },
     });
+  }
+
+  if (method === 'POST' && path === '/api/drive/cdn-auth') {
+    return jsonResponse(
+      {
+        error:
+          'Persistent Google Drive CDN AES-256-GCM Vault requires Node + PostgreSQL ORIGIN_URL. Edge Demo operates in stateless preview mode.',
+      },
+      403
+    );
+  }
+
+  if (method === 'DELETE' && path === '/api/drive/cdn-auth') {
+    return jsonResponse({
+      status: { linked: false, authMode: 'none', linkedCdnEmail: '', linkedAt: '', isPersistent: false },
+    });
+  }
+
+  if (method === 'GET' && (path === '/api/drive/backup/files' || path === '/api/drive/cdn/files')) {
+    return jsonResponse({ files: [] });
+  }
+
+  if (method === 'POST' && (path === '/api/drive/backup' || path === '/api/drive/cdn/upload')) {
+    return jsonResponse(
+      {
+        error:
+          'Live Google Drive file uploads require Node + ORIGIN_URL backend. Add ORIGIN_URL in Cloudflare Worker Secrets for persistent CDN uploads.',
+      },
+      403
+    );
   }
 
   // 11. Support Tickets
