@@ -35,6 +35,7 @@ import {
 } from '../lib/workspace-client.ts';
 import { THEME_PRESETS } from '../lib/theme-engine.ts';
 import { formatRoleBadge } from '../lib/rbac.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
 import { DriveBackupAndCdnPanel } from './DriveBackupAndCdnPanel.tsx';
 import { CustomDomainPanel } from './CustomDomainPanel.tsx';
 import { KycAndRbacPanel } from './KycAndRbacPanel.tsx';
@@ -293,8 +294,9 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   const loadMonthlyReport = React.useCallback(async (month: string) => {
     try {
       const res = await fetch(`/api/reports/monthly?month=${encodeURIComponent(month)}`);
-      if (res.ok) {
-        setMonthlyReport(await res.json());
+      const parsed = await safeParseJsonResponse(res);
+      if (res.ok && parsed.data) {
+        setMonthlyReport(parsed.data);
       }
     } catch {
       // Ignore report load error
@@ -654,9 +656,13 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
       },
       body: JSON.stringify({ mode: nextMode }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to switch environment mode');
-    notifyOk(`Runtime environment switched to ${String(data.policy?.mode || nextMode).toUpperCase()}.`);
+    const parsed = await safeParseJsonResponse<{ policy?: EnvironmentPolicy; error?: string }>(res);
+    if (!res.ok || !parsed.data) {
+      throw new Error(parsed.errorMessage || 'Failed to switch environment mode');
+    }
+    notifyOk(
+      `Runtime environment switched to ${String(parsed.data.policy?.mode || nextMode).toUpperCase()}.`
+    );
     await onRefreshData();
   };
 
@@ -1738,8 +1744,14 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                     </span>
                     <span>·</span>
                     <span className="inline-flex items-center gap-1">
-                      {environmentPolicy?.envLocked && <Lock className="w-3 h-3 text-[var(--accent-primary)]" />}
-                      {environmentPolicy?.envLocked ? 'LOCK_APP_ENV=true' : 'RUNTIME SWITCHABLE'}
+                      {(environmentPolicy?.envLocked || environmentPolicy?.serverlessEdgeFallback) && (
+                        <Lock className="w-3 h-3 text-[var(--accent-primary)]" />
+                      )}
+                      {environmentPolicy?.serverlessEdgeFallback
+                        ? 'SERVERLESS EDGE LOCKED'
+                        : environmentPolicy?.envLocked
+                          ? 'LOCK_APP_ENV=true'
+                          : 'RUNTIME SWITCHABLE'}
                     </span>
                   </div>
                 </div>
@@ -1758,49 +1770,79 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                  {(['demo', 'development', 'staging', 'production'] as AppEnvironmentMode[]).map((modeKey) => {
-                    const isActive = (environmentPolicy?.mode || 'demo') === modeKey;
-                    const meta = envDescriptions[modeKey];
-                    const disabled = Boolean(environmentPolicy?.envLocked);
-                    return (
-                      <button
-                        key={modeKey}
-                        type="button"
-                        disabled={disabled || isActive}
-                        onClick={() =>
-                          setPendingWorkspaceAction({
-                            title: `Switch Environment Mode to ${meta.title.toUpperCase()}`,
-                            description: `${meta.summary} Are you sure you want to update APP_ENV runtime policy to "${modeKey}"?`,
-                            run: async () => {
-                              await handleSwitchEnvironmentMode(modeKey);
-                            },
-                          })
-                        }
-                        className={`text-left rounded-lg border p-3.5 space-y-1.5 transition-colors ${
-                          isActive
-                            ? 'border-[var(--accent-primary)] bg-[var(--bg-subtle)]'
-                            : disabled
-                              ? 'border-[var(--border-hairline)] opacity-50 cursor-not-allowed'
-                              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:border-[var(--text-primary)] cursor-pointer'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between font-mono-tabular">
-                          <span className="font-semibold text-[var(--text-primary)] uppercase">
-                            {modeKey}
-                          </span>
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            {isActive ? 'ACTIVE' : 'SELECT'}
-                          </span>
-                        </div>
-                        <div className="font-medium text-[var(--text-primary)]">{meta.title}</div>
-                        <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
-                          {meta.summary}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
+                {environmentPolicy?.serverlessEdgeFallback ? (
+                  <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-4 space-y-2.5 text-xs">
+                    <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                      <Lock className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                      <span>
+                        {language === 'id'
+                          ? 'Mode Lingkungan Dikunci ke Edge Demo (Serverless Worker Tanpa ORIGIN_URL)'
+                          : 'Environment Mode Locked to Edge Demo (No ORIGIN_URL Backend Attached)'}
+                      </span>
+                    </div>
+                    <p className="text-[var(--text-muted)] leading-relaxed">
+                      {language === 'id'
+                        ? 'Pengubah mode Demo / Staging / Production disembunyikan karena Worker saat ini berjalan di memori Edge tanpa database SQL aktif. Semua tab operasional Dashboard tetap aktif untuk demo.'
+                        : 'The Demo / Staging / Production mode switcher is hidden because this Worker is running in Edge isolate memory without a connected SQL database. All other Dashboard panels remain interactive for demo evaluation.'}
+                    </p>
+                    <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[11px] text-[var(--text-primary)] space-y-1">
+                      <div className="font-semibold">
+                        {language === 'id'
+                          ? 'Cara Beralih ke Mode Produksi / Non-Demo (Menambahkan ORIGIN_URL):'
+                          : 'Quick Guide — Switch to Production (Adding ORIGIN_URL):'}
+                      </div>
+                      <p className="text-[var(--text-muted)]">
+                        {language === 'id'
+                          ? '1. Deploy server Node (`npm start`) ke Cloud Run / Railway / VPS beserta database PostgreSQL (`DATABASE_URL` / `SQL_*`). 2. Buka Cloudflare Dashboard → Worker `lensastudio` → Settings → Variables and Secrets → tambah variabel `ORIGIN_URL` berisi URL backend HTTPS Anda. Pengubah mode & PostgreSQL langsung aktif otomatis tanpa rebuild.'
+                          : '1. Deploy the Node backend (`npm start`) to Cloud Run / Railway / VPS with PostgreSQL (`DATABASE_URL` / `SQL_*`). 2. In Cloudflare Dashboard → Worker `lensastudio` → Settings → Variables and Secrets, add `ORIGIN_URL` pointing to your HTTPS backend URL. Full runtime mode switching unlocks automatically with zero rebuild.'}
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    {(['demo', 'development', 'staging', 'production'] as AppEnvironmentMode[]).map((modeKey) => {
+                      const isActive = (environmentPolicy?.mode || 'demo') === modeKey;
+                      const meta = envDescriptions[modeKey];
+                      const disabled = Boolean(environmentPolicy?.envLocked);
+                      return (
+                        <button
+                          key={modeKey}
+                          type="button"
+                          disabled={disabled || isActive}
+                          onClick={() =>
+                            setPendingWorkspaceAction({
+                              title: `Switch Environment Mode to ${meta.title.toUpperCase()}`,
+                              description: `${meta.summary} Are you sure you want to update APP_ENV runtime policy to "${modeKey}"?`,
+                              run: async () => {
+                                await handleSwitchEnvironmentMode(modeKey);
+                              },
+                            })
+                          }
+                          className={`text-left rounded-lg border p-3.5 space-y-1.5 transition-colors ${
+                            isActive
+                              ? 'border-[var(--accent-primary)] bg-[var(--bg-subtle)]'
+                              : disabled
+                                ? 'border-[var(--border-hairline)] opacity-50 cursor-not-allowed'
+                                : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:border-[var(--text-primary)] cursor-pointer'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between font-mono-tabular">
+                            <span className="font-semibold text-[var(--text-primary)] uppercase">
+                              {modeKey}
+                            </span>
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              {isActive ? 'ACTIVE' : 'SELECT'}
+                            </span>
+                          </div>
+                          <div className="font-medium text-[var(--text-primary)]">{meta.title}</div>
+                          <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                            {meta.summary}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {/* Live Policy Enforcement Matrix */}
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 border-t border-[var(--border-hairline)] pt-4 font-mono-tabular">

@@ -474,6 +474,7 @@ export interface EnvironmentPolicy {
   mode: AppEnvironmentMode;
   bootEnv: AppEnvironmentMode;
   envLocked: boolean;
+  serverlessEdgeFallback?: boolean;
   paymentGatewayMode: 'sandbox' | 'live';
   allowPaymentSimulation: boolean;
   allowDbFallback: boolean;

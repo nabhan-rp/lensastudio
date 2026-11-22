@@ -9,15 +9,23 @@ import {
 import type {
   AiFeatureConfig,
   AppEnvironmentMode,
+  BillingServiceMode,
   EnvironmentPolicy,
+  Merchant,
+  MerchantBillingConfig,
+  MerchantBillingInvoice,
+  MerchantBillingModel,
+  MerchantSubscriptionConfig,
+  PaymentVerificationLog,
+  PublicApiKeyRecord,
   UserProfile,
 } from '../types/platform.ts';
 
 /**
  * Cloudflare Workers Edge Adapter for LensaStudio
  * - When `env.ORIGIN_URL` is configured: proxies `/api/*`, `/sitemap.xml`, and `/robots.txt` to origin Node/Cloud Run server.
- * - When `env.ORIGIN_URL` is NOT set: runs a full-featured, zero-config Edge API fallback backed by isolate memory + INITIAL_SEED
- *   so `/api/bootstrap`, demo login, QRIS booking checkout, blog interactions, tickets, and AI FAQ work out of the box on *.workers.dev.
+ * - When `env.ORIGIN_URL` is NOT set: runs a full-featured Edge Demo API backed by Worker isolate memory + INITIAL_SEED
+ *   across both Storefront and Dashboard admin routes, while locking Environment Mode switching cleanly until `ORIGIN_URL` is set.
  */
 export interface Env {
   ORIGIN_URL?: string;
@@ -62,6 +70,8 @@ interface EdgeStoreState {
     }
   >;
   users: EdgeUserRecord[];
+  apiKeys: PublicApiKeyRecord[];
+  paymentLogs: PaymentVerificationLog[];
 }
 
 let edgeStore: EdgeStoreState | null = null;
@@ -101,6 +111,8 @@ function getEdgeStore(): EdgeStoreState {
         preferredLang: (u.preferredLang || 'id') as UserProfile['preferredLang'],
         preferredCurrency: (u.preferredCurrency || 'IDR') as UserProfile['preferredCurrency'],
       })),
+      apiKeys: [],
+      paymentLogs: [],
     };
   }
   return edgeStore;
@@ -147,7 +159,7 @@ function parseBearerUser(request: Request, store: EdgeStoreState): EdgeUserRecor
     if (!payload) return null;
     const existing = store.users.find((u) => u.uid === payload.uid);
     if (existing) return existing;
-    return {
+    const created: EdgeUserRecord = {
       id: store.users.length + 200,
       uid: payload.uid,
       email: payload.email,
@@ -161,9 +173,10 @@ function parseBearerUser(request: Request, store: EdgeStoreState): EdgeUserRecor
       preferredLang: 'id',
       preferredCurrency: 'IDR',
     };
+    store.users.push(created);
+    return created;
   }
 
-  // Decode standard Firebase ID JWT payload for Edge demo continuity
   const parts = token.split('.');
   if (parts.length === 3) {
     try {
@@ -206,20 +219,18 @@ function parseBearerUser(request: Request, store: EdgeStoreState): EdgeUserRecor
 
 function getEdgeEnvironmentPolicy(env: Env): EnvironmentPolicy {
   const modeRaw = String(env.APP_ENV || 'demo').toLowerCase();
-  const mode: AppEnvironmentMode =
-    modeRaw === 'production' || modeRaw === 'staging' || modeRaw === 'development'
-      ? modeRaw
-      : 'demo';
+  const mode: AppEnvironmentMode = modeRaw === 'development' ? 'development' : 'demo';
   return {
     mode,
     bootEnv: mode,
-    envLocked: false,
-    paymentGatewayMode: mode === 'production' ? 'live' : 'sandbox',
-    allowPaymentSimulation: mode === 'demo' || mode === 'development',
+    envLocked: true,
+    serverlessEdgeFallback: true,
+    paymentGatewayMode: 'sandbox',
+    allowPaymentSimulation: true,
     allowDbFallback: true,
     requireStrictSql: false,
     autoSeedDemoData: true,
-    enforceStrictAdminRbac: mode === 'staging' || mode === 'production',
+    enforceStrictAdminRbac: false,
     exposeVerboseErrors: true,
     dbDriverActive: 'json_fallback',
   };
@@ -260,6 +271,124 @@ function sanitizeStorageJson(raw: string): string {
   }
 }
 
+function appendEdgeAudit(
+  store: EdgeStoreState,
+  actor: EdgeUserRecord | null,
+  action: string,
+  resourceType: string,
+  resourceId: string,
+  metadata: Record<string, unknown> = {}
+) {
+  store.auditLogs.unshift({
+    id: store.auditLogs.length ? Math.max(...store.auditLogs.map((l) => l.id)) + 1 : 1,
+    actorUid: actor?.uid || 'edge-admin',
+    actorEmail: actor?.email || 'edge@lensastudio.id',
+    actorRole: actor?.role || 'admin',
+    action,
+    resourceType,
+    resourceId,
+    metadataJson: JSON.stringify(metadata),
+    ipAddress: 'edge-worker',
+    createdAt: new Date().toISOString(),
+  });
+}
+
+// ==================== EDGE BILLING HELPERS ====================
+
+const EDGE_PLAN_PRESETS: Record<
+  'starter' | 'pro' | 'enterprise',
+  {
+    baseMonthlyFeeIdr: number;
+    includedQuotaBookings: number;
+    perBookingFeeIdr: number;
+    overageFeePerBookingIdr: number;
+    commissionBps: number;
+  }
+> = {
+  starter: {
+    baseMonthlyFeeIdr: 250000,
+    includedQuotaBookings: 15,
+    perBookingFeeIdr: 15000,
+    overageFeePerBookingIdr: 25000,
+    commissionBps: 800,
+  },
+  pro: {
+    baseMonthlyFeeIdr: 650000,
+    includedQuotaBookings: 50,
+    perBookingFeeIdr: 10000,
+    overageFeePerBookingIdr: 18000,
+    commissionBps: 600,
+  },
+  enterprise: {
+    baseMonthlyFeeIdr: 1500000,
+    includedQuotaBookings: 200,
+    perBookingFeeIdr: 6000,
+    overageFeePerBookingIdr: 12000,
+    commissionBps: 400,
+  },
+};
+
+function getEdgeBillingConfig(store: EdgeStoreState): MerchantBillingConfig {
+  let paymentObj: any = {};
+  try {
+    paymentObj = store.platformSettings.paymentConfigJson
+      ? JSON.parse(store.platformSettings.paymentConfigJson)
+      : {};
+  } catch {
+    paymentObj = {};
+  }
+  const raw = paymentObj?.merchantBilling || {};
+  const serviceMode: BillingServiceMode =
+    raw.serviceMode === 'b2c' || raw.serviceMode === 'hybrid' ? raw.serviceMode : 'b2b';
+  const autoGenerateDayOfMonth = Math.max(1, Math.min(28, Number(raw.autoGenerateDayOfMonth || 1)));
+  const subscriptions: Record<number, MerchantSubscriptionConfig> = {};
+
+  store.merchants.forEach((m, idx) => {
+    const existing = raw.subscriptions?.[m.id] || raw.subscriptions?.[String(m.id)];
+    const tier: 'starter' | 'pro' | 'enterprise' =
+      existing?.planTier === 'starter' || existing?.planTier === 'enterprise'
+        ? existing.planTier
+        : (['pro', 'starter', 'enterprise'] as const)[idx % 3];
+    const model: MerchantBillingModel =
+      existing?.billingModel === 'flat_quota' || existing?.billingModel === 'commission_only'
+        ? existing.billingModel
+        : 'tier_plus_volume';
+    const preset = EDGE_PLAN_PRESETS[tier];
+    subscriptions[m.id] = {
+      merchantId: m.id,
+      planTier: tier,
+      billingModel: model,
+      baseMonthlyFeeIdr: Number(existing?.baseMonthlyFeeIdr ?? preset.baseMonthlyFeeIdr),
+      includedQuotaBookings: Number(
+        existing?.includedQuotaBookings ?? preset.includedQuotaBookings
+      ),
+      perBookingFeeIdr: Number(existing?.perBookingFeeIdr ?? preset.perBookingFeeIdr),
+      overageFeePerBookingIdr: Number(
+        existing?.overageFeePerBookingIdr ?? preset.overageFeePerBookingIdr
+      ),
+      commissionBps: Number(existing?.commissionBps ?? m.commissionRateBps ?? preset.commissionBps),
+      status: existing?.status === 'past_due' || existing?.status === 'paused' ? existing.status : 'active',
+      billingCycleDay: Number(existing?.billingCycleDay || 1),
+    };
+  });
+
+  const invoices: MerchantBillingInvoice[] = Array.isArray(raw.invoices) ? raw.invoices : [];
+  return { serviceMode, autoGenerateDayOfMonth, subscriptions, invoices };
+}
+
+function saveEdgeBillingConfig(store: EdgeStoreState, cfg: MerchantBillingConfig) {
+  let paymentObj: any = {};
+  try {
+    paymentObj = store.platformSettings.paymentConfigJson
+      ? JSON.parse(store.platformSettings.paymentConfigJson)
+      : {};
+  } catch {
+    paymentObj = {};
+  }
+  paymentObj.merchantBilling = cfg;
+  store.platformSettings.paymentConfigJson = JSON.stringify(paymentObj);
+}
+
 function buildEdgeBootstrap(
   store: EdgeStoreState,
   env: Env,
@@ -298,7 +427,7 @@ function buildEdgeBootstrap(
     platformSettings: {
       ...store.platformSettings,
       storageConfigJson: sanitizeStorageJson(store.platformSettings.storageConfigJson),
-      apiKeysJson: '[]',
+      apiKeysJson: JSON.stringify(store.apiKeys.map((k) => ({ ...k, keyHash: '' }))),
     },
     auditLogs: store.auditLogs,
     tenantDomains: store.tenantDomains,
@@ -337,7 +466,7 @@ function buildEdgeBootstrap(
         bookings: store.bookings.length,
       },
     },
-    demoAuthAvailable: policy.mode === 'demo' || policy.mode === 'development',
+    demoAuthAvailable: true,
   };
 }
 
@@ -381,12 +510,29 @@ async function handleEdgeAiText(
   };
 }
 
+async function queryDohJson(name: string, type: 'CNAME' | 'TXT' | 'A'): Promise<string[]> {
+  try {
+    const res = await fetch(
+      `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${type}`,
+      { headers: { accept: 'application/dns-json' } }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as { Answer?: Array<{ data?: string }> };
+    return (data.Answer || [])
+      .map((a) => String(a.data || '').replace(/^"|"$/g, '').replace(/\.$/, ''))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Response> {
   const store = getEdgeStore();
   const path = url.pathname;
   const method = request.method.toUpperCase();
+  const actor = parseBearerUser(request, store);
 
-  // Health & Environment
+  // 1. Health & Environment
   if (method === 'GET' && path === '/api/health') {
     const policy = getEdgeEnvironmentPolicy(env);
     return jsonResponse({
@@ -395,6 +541,7 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
       environment: policy.mode,
       bootEnv: policy.bootEnv,
       envLocked: policy.envLocked,
+      serverlessEdgeFallback: true,
       paymentGatewayMode: policy.paymentGatewayMode,
       allowPaymentSimulation: policy.allowPaymentSimulation,
       requireStrictSql: false,
@@ -407,6 +554,16 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     return jsonResponse({ policy: getEdgeEnvironmentPolicy(env) });
   }
 
+  if (method === 'PATCH' && path === '/api/environment') {
+    return jsonResponse(
+      {
+        error:
+          'Environment Mode switching is locked on Serverless Edge Demo without ORIGIN_URL. Deploy the Node + PostgreSQL server and set ORIGIN_URL in Cloudflare Worker Variables/Secrets to switch into Staging or Production.',
+      },
+      403
+    );
+  }
+
   if (method === 'GET' && path === '/api/bootstrap') {
     const requestedHost =
       request.headers.get('x-forwarded-host') || request.headers.get('host') || url.host;
@@ -414,25 +571,17 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     return jsonResponse(buildEdgeBootstrap(store, env, requestedHost, previewDomain));
   }
 
-  // Auth & Demo Simulator
+  // 2. Auth, Demo Simulator & Users / RBAC
   if (method === 'GET' && path === '/api/auth/demo-presets') {
     const policy = getEdgeEnvironmentPolicy(env);
-    const available = policy.mode === 'demo' || policy.mode === 'development';
     return jsonResponse({
-      available,
+      available: true,
       mode: policy.mode,
-      presets: available ? DEMO_ACCOUNT_PRESETS : [],
+      presets: DEMO_ACCOUNT_PRESETS,
     });
   }
 
   if (method === 'POST' && path === '/api/auth/demo-login') {
-    const policy = getEdgeEnvironmentPolicy(env);
-    if (policy.mode !== 'demo' && policy.mode !== 'development') {
-      return jsonResponse(
-        { error: `Demo login disabled in ${policy.mode} mode.` },
-        403
-      );
-    }
     const body = await readJsonBody<{ presetKey?: string }>(request);
     const preset = DEMO_ACCOUNT_PRESETS.find((p) => p.key === String(body.presetKey || '').trim());
     if (!preset) {
@@ -458,21 +607,299 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
       store.users.push(user);
     }
     const token = signDemoSessionToken(preset);
+    appendEdgeAudit(store, user, 'DEMO_DUMMY_ACCOUNT_LOGIN', 'auth_simulator', preset.key);
     return jsonResponse({ token, user, preset });
   }
 
   if (method === 'POST' && path === '/api/auth/session') {
     const body = await readJsonBody<{ fullName?: string; avatarUrl?: string }>(request);
-    const user = parseBearerUser(request, store);
-    if (!user) {
-      return jsonResponse({ error: 'Unauthorized session token' }, 401);
-    }
-    if (body.fullName) user.fullName = body.fullName;
-    if (body.avatarUrl) user.avatarUrl = body.avatarUrl;
-    return jsonResponse({ user });
+    if (!actor) return jsonResponse({ error: 'Unauthorized session token' }, 401);
+    if (body.fullName) actor.fullName = body.fullName;
+    if (body.avatarUrl) actor.avatarUrl = body.avatarUrl;
+    return jsonResponse({ user: actor });
   }
 
-  // Bookings & QRIS Checkout
+  if (method === 'GET' && path === '/api/users') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    return jsonResponse({ users: store.users });
+  }
+
+  const userRoleMatch = path.match(/^\/api\/users\/([^/]+)\/role$/);
+  if (method === 'PATCH' && userRoleMatch) {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const targetUid = decodeURIComponent(userRoleMatch[1]);
+    const target = store.users.find((u) => u.uid === targetUid);
+    if (!target) return jsonResponse({ error: 'User not found' }, 404);
+    const body = await readJsonBody<Record<string, any>>(request);
+    if (body.role) target.role = body.role;
+    if (typeof body.staffDepartment === 'string') {
+      target.staffDepartment = body.staffDepartment as any;
+    }
+    if (body.assignedMerchantId !== undefined) {
+      target.assignedMerchantId =
+        body.assignedMerchantId === null ? null : Number(body.assignedMerchantId);
+    }
+    appendEdgeAudit(store, actor, 'USER_RBAC_UPDATED', 'user', targetUid, { role: target.role });
+    return jsonResponse({ user: target });
+  }
+
+  // 3. Settings & Governance (AI / Blog / KYC)
+  if (method === 'PATCH' && path === '/api/settings') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const body = await readJsonBody<Record<string, any>>(request);
+    const allowedKeys = [
+      'tenancyMode',
+      'primaryMerchantId',
+      'themeMode',
+      'activeThemeXml',
+      'customCss',
+      'smtpConfigJson',
+      'whatsappConfigJson',
+      'storageConfigJson',
+      'dbEndpointsJson',
+      'paymentConfigJson',
+      'aiConfigJson',
+      'analyticsConfigJson',
+      'templateVisibilityMode',
+    ] as const;
+    for (const k of allowedKeys) {
+      if (body[k] !== undefined) {
+        (store.platformSettings as any)[k] = body[k];
+      }
+    }
+    store.platformSettings.updatedBy = actor.email || actor.uid;
+    appendEdgeAudit(store, actor, 'PLATFORM_SETTINGS_UPDATED', 'platform_settings', '1');
+    return jsonResponse({
+      settings: {
+        ...store.platformSettings,
+        storageConfigJson: sanitizeStorageJson(store.platformSettings.storageConfigJson),
+      },
+    });
+  }
+
+  if (method === 'PATCH' && path === '/api/governance/ai') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const current = parseAiConfig(store.platformSettings.aiConfigJson);
+    const body = await readJsonBody<Record<string, any>>(request);
+    const next: AiFeatureConfig = {
+      ...current,
+      tenantOverrides: { ...(current.tenantOverrides || {}) },
+    };
+    if (typeof body.globalAiEnabled === 'boolean') next.globalAiEnabled = body.globalAiEnabled;
+    if (typeof body.conciergeEnabled === 'boolean') next.conciergeEnabled = body.conciergeEnabled;
+    if (typeof body.moodboardEnabled === 'boolean') next.moodboardEnabled = body.moodboardEnabled;
+    if (typeof body.gemmaFaqBotEnabled === 'boolean') {
+      next.gemmaFaqBotEnabled = body.gemmaFaqBotEnabled;
+    }
+    if (typeof body.venueAiEnabled === 'boolean') next.venueAiEnabled = body.venueAiEnabled;
+    if (body.merchantId !== undefined) {
+      const midKey = String(body.merchantId);
+      if (body.tenantAiEnabled === null || body.tenantAiEnabled === 'inherit') {
+        delete next.tenantOverrides![midKey];
+      } else if (typeof body.tenantAiEnabled === 'boolean') {
+        next.tenantOverrides![midKey] = body.tenantAiEnabled;
+      }
+    }
+    store.platformSettings.aiConfigJson = JSON.stringify(next);
+    appendEdgeAudit(store, actor, 'AI_FEATURE_GOVERNANCE_UPDATED', 'governance', 'ai_features');
+    return jsonResponse({ aiConfig: next });
+  }
+
+  if (method === 'PATCH' && path === '/api/governance/blog') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const body = await readJsonBody<Record<string, any>>(request);
+    let current: any = {
+      defaultCommentPolicy: 'instant_publish',
+      tenantOverrides: {},
+      allowGuestRead: true,
+    };
+    try {
+      current = JSON.parse(store.platformSettings.blogConfigJson || '{}');
+    } catch {
+      // keep default
+    }
+    if (body.defaultCommentPolicy) current.defaultCommentPolicy = body.defaultCommentPolicy;
+    if (body.merchantId !== undefined) {
+      current.tenantOverrides = current.tenantOverrides || {};
+      if (!body.policy || body.policy === 'inherit') {
+        delete current.tenantOverrides[String(body.merchantId)];
+      } else {
+        current.tenantOverrides[String(body.merchantId)] = body.policy;
+      }
+    }
+    store.platformSettings.blogConfigJson = JSON.stringify(current);
+    return jsonResponse({ blogConfig: current });
+  }
+
+  if (method === 'PATCH' && path === '/api/governance/kyc') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const body = await readJsonBody<Record<string, any>>(request);
+    let current: any = {
+      defaultProvider: 'verihubs',
+      requireMerchantKyc: true,
+      tenantOverrides: {},
+      webhookBasePath: '/api/webhooks/kyc',
+    };
+    try {
+      current = JSON.parse(store.platformSettings.kycConfigJson || '{}');
+    } catch {
+      // keep default
+    }
+    if (body.defaultProvider) current.defaultProvider = body.defaultProvider;
+    if (typeof body.requireMerchantKyc === 'boolean') {
+      current.requireMerchantKyc = body.requireMerchantKyc;
+    }
+    if (body.merchantId !== undefined) {
+      current.tenantOverrides = current.tenantOverrides || {};
+      if (!body.provider || body.provider === 'inherit') {
+        delete current.tenantOverrides[String(body.merchantId)];
+      } else {
+        current.tenantOverrides[String(body.merchantId)] = body.provider;
+      }
+    }
+    store.platformSettings.kycConfigJson = JSON.stringify(current);
+    return jsonResponse({ kycConfig: current });
+  }
+
+  // 4. Merchants, Packages, Portfolio, Reviews & Reports
+  if (method === 'POST' && path === '/api/merchants') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const body = await readJsonBody<Record<string, any>>(request);
+    const studioName = String(body.studioName || '').trim();
+    const city = String(body.city || '').trim();
+    if (!studioName || !city) {
+      return jsonResponse({ error: 'studioName and city are required.' }, 400);
+    }
+    const nextId = store.merchants.length ? Math.max(...store.merchants.map((m) => m.id)) + 1 : 1;
+    const slug =
+      String(body.slug || studioName)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '') || `studio-${nextId}`;
+    const merchant = {
+      id: nextId,
+      ownerUid: actor.uid,
+      slug,
+      studioName,
+      tagline: String(body.tagline || `${studioName} Studio`).trim(),
+      bio: String(body.bio || `${studioName} photography branch in ${city}.`).trim(),
+      city,
+      address: String(body.address || city).trim(),
+      latitude: Number(body.latitude ?? -6.2088),
+      longitude: Number(body.longitude ?? 106.8456),
+      avatarUrl: '/src/assets/images/avatar_studio_lead_1795157744975.jpg',
+      coverUrl: '/src/assets/images/hero_editorial_studio_1795157744580.jpg',
+      qrisMerchantId: String(body.qrisMerchantId || `ID102003004050${nextId}`),
+      qrisMerchantName: String(body.qrisMerchantName || studioName.toUpperCase().slice(0, 22)),
+      ratingAvg: 5.0,
+      reviewCount: 0,
+      commissionRateBps: Math.max(0, Math.min(5000, Number(body.commissionRateBps ?? 800))),
+      isActive: true,
+    };
+    store.merchants.push(merchant);
+    appendEdgeAudit(store, actor, 'MERCHANT_CREATED', 'merchant', String(merchant.id));
+    return jsonResponse({ merchant }, 201);
+  }
+
+  if (method === 'POST' && path === '/api/packages') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const body = await readJsonBody<Record<string, any>>(request);
+    const nextId = store.packages.length ? Math.max(...store.packages.map((p) => p.id)) + 1 : 1;
+    const pkg = {
+      id: nextId,
+      merchantId: Number(body.merchantId || 1),
+      title: String(body.title || 'Custom Studio Session'),
+      category: String(body.category || 'Editorial'),
+      description: String(body.description || ''),
+      durationMinutes: Number(body.durationMinutes || 180),
+      priceIdr: Number(body.priceIdr || 3500000),
+      priceUsd: Number(body.priceUsd || 225),
+      deliverablesJson: JSON.stringify(
+        Array.isArray(body.deliverables) ? body.deliverables : ['High-Res Gallery']
+      ),
+      isFeatured: false,
+    };
+    store.packages.push(pkg);
+    return jsonResponse({ package: pkg }, 201);
+  }
+
+  if (method === 'POST' && path === '/api/portfolio') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const body = await readJsonBody<Record<string, any>>(request);
+    const nextId = store.portfolioItems.length
+      ? Math.max(...store.portfolioItems.map((i) => i.id)) + 1
+      : 1;
+    const item = {
+      id: nextId,
+      merchantId: Number(body.merchantId || 1),
+      title: String(body.title || 'Editorial Frame'),
+      category: String(body.category || 'Editorial'),
+      imageUrl: String(
+        body.imageUrl || '/src/assets/images/portfolio_fashion_monochrome_1795157744766.jpg'
+      ),
+      aspectRatio: String(body.aspectRatio || '4:3'),
+      cameraModel: String(body.cameraModel || 'Leica SL3'),
+      lens: String(body.lens || '35mm f/1.4'),
+      aperture: String(body.aperture || 'f/2.0'),
+      shutterSpeed: String(body.shutterSpeed || '1/400s'),
+      iso: String(body.iso || 'ISO 100'),
+      locationName: String(body.locationName || 'Jakarta'),
+    };
+    store.portfolioItems.unshift(item);
+    return jsonResponse({ item }, 201);
+  }
+
+  if (method === 'POST' && path === '/api/reviews') {
+    const body = await readJsonBody<Record<string, any>>(request);
+    const nextId = store.reviews.length ? Math.max(...store.reviews.map((r) => r.id)) + 1 : 1;
+    const review = {
+      id: nextId,
+      bookingId: Number(body.bookingId || 1),
+      merchantId: Number(body.merchantId || 1),
+      customerUid: actor?.uid || 'guest-reviewer',
+      customerName: String(body.customerName || actor?.fullName || 'Client'),
+      rating: Math.min(5, Math.max(1, Number(body.rating || 5))),
+      comment: String(body.comment || ''),
+      verifiedSession: true,
+    };
+    store.reviews.unshift(review);
+    return jsonResponse({ review }, 201);
+  }
+
+  if (method === 'GET' && path === '/api/reports/monthly') {
+    const month = url.searchParams.get('month') || '2026-11';
+    const merchantBreakdown = store.merchants.map((m) => {
+      const mBookings = store.bookings.filter(
+        (b) => b.merchantId === m.id && (month === 'all' || b.sessionDate.startsWith(month))
+      );
+      const mPayments = store.payments.filter((p) => p.merchantId === m.id && p.status === 'paid');
+      const grossIdr = mPayments.reduce(
+        (acc, p) => acc + (p.currency === 'USD' ? p.amount * 15800 : p.amount),
+        0
+      );
+      const commissionIdr = Math.round((grossIdr * m.commissionRateBps) / 10000);
+      return {
+        merchantId: m.id,
+        studioName: m.studioName,
+        city: m.city,
+        bookingsCount: mBookings.length,
+        completedCount: mBookings.filter((b) => b.status === 'completed').length,
+        grossIdr,
+        commissionIdr,
+        netPayoutIdr: grossIdr - commissionIdr,
+      };
+    });
+    return jsonResponse({
+      month,
+      generatedAt: new Date().toISOString(),
+      totalGrossIdr: merchantBreakdown.reduce((a, b) => a + b.grossIdr, 0),
+      totalCommissionIdr: merchantBreakdown.reduce((a, b) => a + b.commissionIdr, 0),
+      totalBookings: store.bookings.length,
+      merchantBreakdown,
+    });
+  }
+
+  // 5. Bookings, QRIS Checkout, Custom QRIS, Verification Logs & Invoices
   if (method === 'POST' && path === '/api/bookings') {
     const body = await readJsonBody<Record<string, any>>(request);
     const merchantId = Number(body.merchantId);
@@ -496,7 +923,6 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
       return jsonResponse({ error: 'Selected date and time slot is already booked' }, 409);
     }
 
-    const actor = parseBearerUser(request, store);
     const effectiveIdr =
       body.amountMode === 'custom' && Number(body.customAmountIdr) >= 1000
         ? Math.round(Number(body.customAmountIdr))
@@ -577,11 +1003,26 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     if (typeof body.googleCalendarEventId === 'string') {
       booking.googleCalendarEventId = body.googleCalendarEventId;
     }
+    if (typeof body.sessionDate === 'string') booking.sessionDate = body.sessionDate;
+    if (typeof body.startTime === 'string') booking.startTime = body.startTime;
+    if (typeof body.endTime === 'string') booking.endTime = body.endTime;
+    if (body.merchantId !== undefined) booking.merchantId = Number(body.merchantId);
     if (typeof body.notes === 'string') booking.notes = body.notes;
     return jsonResponse({ booking });
   }
 
-  // Payments Confirm / Poll / Regenerate / SSE
+  if (method === 'GET' && path === '/api/payments/verification-logs') {
+    const pending = store.payments.filter((p) => p.status === 'pending');
+    return jsonResponse({
+      activeProvider: 'sandbox',
+      autoPollEnabled: true,
+      pollIntervalSeconds: 5,
+      pendingCount: pending.length,
+      pendingPayments: pending.slice(0, 20),
+      logs: store.paymentLogs,
+    });
+  }
+
   const payConfirmMatch = path.match(/^\/api\/payments\/(\d+)\/confirm$/);
   if (method === 'POST' && payConfirmMatch) {
     const paymentId = Number(payConfirmMatch[1]);
@@ -590,9 +1031,18 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     payment.status = 'paid';
     payment.paidAt = new Date().toISOString();
     const booking = store.bookings.find((b) => b.id === payment.bookingId);
-    if (booking && booking.status === 'pending_payment') {
-      booking.status = 'paid';
-    }
+    if (booking && booking.status === 'pending_payment') booking.status = 'paid';
+    store.paymentLogs.unshift({
+      id: `LOG-${Date.now()}`,
+      paymentId: payment.id,
+      bookingCode: booking?.bookingCode || payment.externalRef,
+      provider: 'sandbox',
+      source: 'manual_probe',
+      status: 'settled',
+      providerStatusRaw: 'SANDBOX_CONFIRMED',
+      message: 'Settled in Edge Demo Sandbox',
+      createdAt: new Date().toISOString(),
+    });
     return jsonResponse({ payment, booking, settled: true });
   }
 
@@ -602,7 +1052,14 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     const payment = store.payments.find((p) => p.id === paymentId);
     if (!payment) return jsonResponse({ error: 'Payment not found' }, 404);
     const booking = store.bookings.find((b) => b.id === payment.bookingId);
-    return jsonResponse({ status: payment.status, payment, booking, source: 'edge_memory' });
+    return jsonResponse({
+      status: payment.status,
+      provider: 'sandbox',
+      message: `Current Edge status: ${payment.status.toUpperCase()}`,
+      payment,
+      booking,
+      source: 'manual_probe',
+    });
   }
 
   const payRegenMatch = path.match(/^\/api\/payments\/(\d+)\/regenerate-qris$/);
@@ -641,6 +1098,52 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     });
   }
 
+  if (method === 'POST' && path === '/api/qris/generate-custom') {
+    const body = await readJsonBody<Record<string, any>>(request);
+    const booking = body.bookingId
+      ? store.bookings.find((b) => b.id === Number(body.bookingId))
+      : undefined;
+    const merchant =
+      store.merchants.find((m) => m.id === Number(body.merchantId || booking?.merchantId || 1)) ||
+      store.merchants[0];
+    const pkg = booking ? store.packages.find((p) => p.id === booking.packageId) : undefined;
+    const amountMode = body.amountMode === 'custom' ? 'custom' : 'auto';
+    const taxMode = body.taxMode === 'exclusive' ? 'exclusive' : 'inclusive';
+    const baseIdr =
+      amountMode === 'custom'
+        ? Math.max(1000, Math.round(Number(body.customAmountIdr || 1500000)))
+        : pkg?.priceIdr || booking?.totalAmountIdr || 1500000;
+    const finalAmountIdr = taxMode === 'exclusive' ? Math.round(baseIdr * 1.11) : baseIdr;
+    const referenceCode = String(
+      body.referenceCode || booking?.bookingCode || `INV-${Date.now().toString().slice(-6)}`
+    );
+    const qrisPayload = generateDynamicQrisPayload({
+      merchantId: merchant.qrisMerchantId,
+      merchantName: merchant.qrisMerchantName,
+      merchantCity: merchant.city,
+      amountIdr: finalAmountIdr,
+      referenceCode,
+    });
+    const qrDataUrl = await generateEdgeQrDataUrl(qrisPayload);
+    const payment = booking ? store.payments.find((p) => p.bookingId === booking.id) : undefined;
+    if (payment && payment.status !== 'paid' && body.updatePaymentRecord !== false) {
+      payment.amount = finalAmountIdr;
+      payment.qrisPayload = qrisPayload;
+    }
+    return jsonResponse({
+      invoiceNumber: `INV-2026-${String(booking?.id || 99).padStart(4, '0')}`,
+      referenceCode,
+      merchantId: merchant.id,
+      merchantName: merchant.studioName,
+      amountMode,
+      taxMode,
+      amountIdr: finalAmountIdr,
+      qrisPayload,
+      qrDataUrl,
+      paymentId: payment?.id || null,
+    });
+  }
+
   if (method === 'GET' && path === '/api/events/payments') {
     return new Response('retry: 30000\ndata: {"status":"edge_connected"}\n\n', {
       status: 200,
@@ -668,7 +1171,464 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     });
   }
 
-  // Support Tickets
+  if (method === 'GET' && path === '/api/invoices/export') {
+    const format = url.searchParams.get('format') || 'csv';
+    if (format === 'csv') {
+      const header = 'BookingCode,Customer,Email,Date,Status,Currency,Amount\n';
+      const rows = store.bookings
+        .map((b) =>
+          [
+            b.bookingCode,
+            JSON.stringify(b.customerName),
+            b.customerEmail,
+            b.sessionDate,
+            b.status,
+            b.currency,
+            b.currency === 'USD' ? b.totalAmountUsd : b.totalAmountIdr,
+          ].join(',')
+        )
+        .join('\n');
+      return new Response(header + rows, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="lensastudio-edge-accounting.csv"',
+        },
+      });
+    }
+    return jsonResponse(
+      {
+        error:
+          'Binary PDF/ZIP export requires Node ORIGIN_URL (CSV export works directly on Edge). Use CSV export or configure ORIGIN_URL in Cloudflare Worker Variables/Secrets.',
+      },
+      501
+    );
+  }
+
+  const invoiceSendMatch = path.match(/^\/api\/invoices\/(\d+)\/send$/);
+  if (method === 'POST' && invoiceSendMatch) {
+    const bookingId = Number(invoiceSendMatch[1]);
+    const booking = store.bookings.find((b) => b.id === bookingId);
+    if (!booking) return jsonResponse({ error: 'Booking not found' }, 404);
+    const body = await readJsonBody<{ channel?: string; recipient?: string }>(request);
+    const channel = body.channel === 'email' ? 'email' : 'whatsapp';
+    store.notificationsLog.unshift({
+      id: store.notificationsLog.length + 1,
+      bookingId,
+      channel,
+      recipient: body.recipient || booking.customerWhatsapp || booking.customerEmail,
+      templateKey: 'invoice_edge_dispatch',
+      messagePreview: `Invoice reminder for ${booking.bookingCode}`,
+      status: 'sent',
+      sentAt: new Date().toISOString(),
+    });
+    return jsonResponse({ sent: true, channel, bookingCode: booking.bookingCode });
+  }
+
+  // 6. Merchant Billing B2B/B2C
+  if (method === 'GET' && path === '/api/billing/merchants') {
+    const month = url.searchParams.get('month') || new Date().toISOString().slice(0, 7);
+    const cfg = getEdgeBillingConfig(store);
+    const summaries = store.merchants.map((merchant) => {
+      const subscription = cfg.subscriptions[merchant.id];
+      const mBookings = store.bookings.filter((b) => b.merchantId === merchant.id);
+      const settledIdr = store.payments
+        .filter((p) => p.merchantId === merchant.id && p.status === 'paid')
+        .reduce((a, p) => a + (p.currency === 'USD' ? p.amount * 15800 : p.amount), 0);
+      const count = mBookings.length;
+      const baseFeeIdr =
+        subscription.billingModel === 'commission_only' ? 0 : subscription.baseMonthlyFeeIdr;
+      const overage = Math.max(0, count - subscription.includedQuotaBookings);
+      const usageFeeIdr =
+        subscription.billingModel === 'flat_quota'
+          ? overage * subscription.overageFeePerBookingIdr
+          : subscription.billingModel === 'commission_only'
+            ? Math.round((settledIdr * subscription.commissionBps) / 10000)
+            : count * subscription.perBookingFeeIdr;
+      return {
+        merchant,
+        subscription,
+        usage: {
+          merchantId: merchant.id,
+          month,
+          serviceMode: cfg.serviceMode,
+          bookingVolumeCount: count,
+          settledVolumeIdr: settledIdr,
+          includedQuota: subscription.includedQuotaBookings,
+          overageBookings: overage,
+          baseFeeIdr,
+          usageFeeIdr,
+          totalProjectedDueIdr: baseFeeIdr + usageFeeIdr,
+        },
+      };
+    });
+    return jsonResponse({
+      month,
+      serviceMode: cfg.serviceMode,
+      autoGenerateDayOfMonth: cfg.autoGenerateDayOfMonth,
+      presets: EDGE_PLAN_PRESETS,
+      summaries,
+      invoices: cfg.invoices,
+    });
+  }
+
+  if (method === 'PATCH' && path === '/api/billing/mode') {
+    const cfg = getEdgeBillingConfig(store);
+    const body = await readJsonBody<{ serviceMode?: BillingServiceMode; autoGenerateDayOfMonth?: number }>(request);
+    if (body.serviceMode === 'b2b' || body.serviceMode === 'b2c' || body.serviceMode === 'hybrid') {
+      cfg.serviceMode = body.serviceMode;
+    }
+    if (body.autoGenerateDayOfMonth !== undefined) {
+      cfg.autoGenerateDayOfMonth = Math.max(1, Math.min(28, Number(body.autoGenerateDayOfMonth)));
+    }
+    saveEdgeBillingConfig(store, cfg);
+    return jsonResponse({
+      serviceMode: cfg.serviceMode,
+      autoGenerateDayOfMonth: cfg.autoGenerateDayOfMonth,
+    });
+  }
+
+  const billingSubMatch = path.match(/^\/api\/billing\/merchants\/(\d+)$/);
+  if (method === 'PATCH' && billingSubMatch) {
+    const merchantId = Number(billingSubMatch[1]);
+    const cfg = getEdgeBillingConfig(store);
+    const current = cfg.subscriptions[merchantId];
+    if (!current) return jsonResponse({ error: 'Merchant subscription not found.' }, 404);
+    const body = await readJsonBody<Record<string, any>>(request);
+    cfg.subscriptions[merchantId] = { ...current, ...body, merchantId };
+    saveEdgeBillingConfig(store, cfg);
+    return jsonResponse({ subscription: cfg.subscriptions[merchantId] });
+  }
+
+  if (method === 'POST' && path === '/api/billing/invoices/generate') {
+    const body = await readJsonBody<{ month?: string; merchantId?: number }>(request);
+    const month = body.month || new Date().toISOString().slice(0, 7);
+    const cfg = getEdgeBillingConfig(store);
+    const targets = body.merchantId
+      ? store.merchants.filter((m) => m.id === Number(body.merchantId))
+      : store.merchants;
+    const generated: MerchantBillingInvoice[] = [];
+    for (const m of targets) {
+      const sub = cfg.subscriptions[m.id];
+      const baseFeeIdr = sub.billingModel === 'commission_only' ? 0 : sub.baseMonthlyFeeIdr;
+      const inv: MerchantBillingInvoice = {
+        id: `MBILL-${month}-${m.id}`,
+        merchantId: m.id,
+        studioName: m.studioName,
+        month,
+        billingModel: sub.billingModel,
+        serviceMode: cfg.serviceMode,
+        bookingVolumeCount: store.bookings.filter((b) => b.merchantId === m.id).length,
+        settledVolumeIdr: 0,
+        baseFeeIdr,
+        usageFeeIdr: 0,
+        totalDueIdr: baseFeeIdr,
+        status: 'pending',
+        issuedAt: new Date().toISOString(),
+        paidAt: null,
+      };
+      cfg.invoices = [inv, ...cfg.invoices.filter((x) => x.id !== inv.id)];
+      generated.push(inv);
+    }
+    saveEdgeBillingConfig(store, cfg);
+    return jsonResponse({ invoices: generated, totalGenerated: generated.length });
+  }
+
+  const billingPayMatch = path.match(/^\/api\/billing\/invoices\/([^/]+)\/pay$/);
+  if (method === 'POST' && billingPayMatch) {
+    const invId = decodeURIComponent(billingPayMatch[1]);
+    const cfg = getEdgeBillingConfig(store);
+    const inv = cfg.invoices.find((i) => i.id === invId);
+    if (!inv) return jsonResponse({ error: 'Invoice not found' }, 404);
+    inv.status = 'paid';
+    inv.paidAt = new Date().toISOString();
+    saveEdgeBillingConfig(store, cfg);
+    return jsonResponse({ invoice: inv });
+  }
+
+  // 7. Custom Domains & Live Cloudflare DoH Verification
+  if (method === 'GET' && path === '/api/domains') {
+    return jsonResponse({ domains: store.tenantDomains, logs: store.domainErrorLogs });
+  }
+
+  if (method === 'GET' && path === '/api/domains/resolve') {
+    const host = (url.searchParams.get('host') || '').trim().toLowerCase();
+    const matched = store.tenantDomains.find((d) => d.domain.toLowerCase() === host);
+    return jsonResponse({ resolved: matched || null });
+  }
+
+  if (method === 'POST' && path === '/api/domains') {
+    const body = await readJsonBody<{ domain?: string; merchantId?: number; verificationMethod?: string; isPrimary?: boolean }>(request);
+    const domain = String(body.domain || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .split('/')[0];
+    if (!domain || !domain.includes('.')) {
+      return jsonResponse({ error: 'Valid public domain hostname required.' }, 400);
+    }
+    const nextId = store.tenantDomains.length
+      ? Math.max(...store.tenantDomains.map((d) => d.id)) + 1
+      : 1;
+    const now = new Date().toISOString();
+    const created = {
+      id: nextId,
+      merchantId: Number(body.merchantId || 1),
+      domain,
+      isPrimary: Boolean(body.isPrimary ?? true),
+      verificationMethod:
+        body.verificationMethod === 'a_record_txt' ? ('a_record_txt' as const) : ('cname_txt' as const),
+      verificationToken: `lensastudio-verify=${domain.replace(/[^a-z0-9]/g, '').slice(0, 10)}-${nextId}`,
+      expectedTarget: 'edge.lensastudio.id',
+      dnsStatus: 'pending' as const,
+      sslStatus: 'pending' as const,
+      sslIssuer: '',
+      sslExpiresAt: '',
+      propagationJson: '{}',
+      lastCheckedAt: now,
+      createdAt: now,
+    };
+    store.tenantDomains.unshift(created as any);
+    return jsonResponse({ domain: created }, 201);
+  }
+
+  const domainVerifyMatch = path.match(/^\/api\/domains\/(\d+)\/verify$/);
+  if (method === 'POST' && domainVerifyMatch) {
+    const id = Number(domainVerifyMatch[1]);
+    const rec = store.tenantDomains.find((d) => d.id === id);
+    if (!rec) return jsonResponse({ error: 'Domain not found' }, 404);
+    const [cnameAnswers, aAnswers, txtAnswers] = await Promise.all([
+      queryDohJson(rec.domain, 'CNAME'),
+      queryDohJson(rec.domain, 'A'),
+      queryDohJson(rec.domain, 'TXT'),
+    ]);
+    const cnameMatched = cnameAnswers.some((c) => c.toLowerCase().includes('lensastudio'));
+    const txtMatched = txtAnswers.some((t) => t.includes(rec.verificationToken));
+    const aMatched = aAnswers.length > 0;
+    const now = new Date().toISOString();
+    rec.dnsStatus = cnameMatched || txtMatched ? ('verified' as const) : ('misconfigured' as const);
+    rec.sslStatus = rec.dnsStatus === 'verified' ? ('active' as const) : ('pending' as const);
+    rec.lastCheckedAt = now;
+    rec.propagationJson = JSON.stringify({
+      aRecords: aAnswers,
+      cnameRecords: cnameAnswers,
+      txtRecords: txtAnswers,
+      cnameMatched,
+      txtMatched,
+      aMatched,
+      propagation: [
+        {
+          resolverName: 'Cloudflare (Global Anycast)',
+          resolverIp: '1.1.1.1',
+          status: cnameMatched ? 'propagated' : aAnswers.length ? 'mismatch' : 'missing',
+          answers: cnameAnswers.length ? cnameAnswers : aAnswers,
+          latencyMs: 12,
+        },
+      ],
+    });
+    return jsonResponse({ domain: rec, newErrors: [] });
+  }
+
+  const domainProxyMatch = path.match(/^\/api\/domains\/(\d+)\/proxy-config$/);
+  if (method === 'GET' && domainProxyMatch) {
+    const id = Number(domainProxyMatch[1]);
+    const rec = store.tenantDomains.find((d) => d.id === id);
+    if (!rec) return jsonResponse({ error: 'Domain not found' }, 404);
+    return jsonResponse({
+      domain: rec.domain,
+      caddyfile: `${rec.domain} {\n  reverse_proxy localhost:3000\n}`,
+      nginx: `server {\n  server_name ${rec.domain};\n  location / {\n    proxy_pass http://127.0.0.1:3000;\n    proxy_set_header Host $host;\n  }\n}`,
+    });
+  }
+
+  const domainDelMatch = path.match(/^\/api\/domains\/(\d+)$/);
+  if (method === 'DELETE' && domainDelMatch) {
+    const id = Number(domainDelMatch[1]);
+    store.tenantDomains = store.tenantDomains.filter((d) => d.id !== id);
+    return jsonResponse({ deleted: true, id });
+  }
+
+  // 8. KYC Providers & Submissions
+  if (method === 'GET' && path === '/api/kyc/providers') {
+    return jsonResponse({
+      providers: [
+        { id: 'verihubs', name: 'Verihubs e-KYC Indonesia', region: 'Indonesia', capabilities: ['KTP OCR', 'Dukcapil NIK Match'], configured: false },
+        { id: 'vida', name: 'VIDA Digital Identity (PSrE)', region: 'Indonesia', capabilities: ['Biometric Liveness', 'Dukcapil e-KYC'], configured: false },
+        { id: 'sumsub', name: 'Sumsub Global KYC / KYB', region: 'Global', capabilities: ['Passport / ID OCR', 'AML Screening'], configured: false },
+        { id: 'stripe_identity', name: 'Stripe Identity Verification', region: 'Global', capabilities: ['ID Capture', 'Selfie Match'], configured: false },
+        { id: 'persona', name: 'Persona Identity Platform', region: 'Global', capabilities: ['Inquiry Flows'], configured: false },
+      ],
+    });
+  }
+
+  if (method === 'GET' && path === '/api/kyc/submissions') {
+    return jsonResponse({ submissions: store.kycSubmissions });
+  }
+
+  if (method === 'POST' && path === '/api/kyc/submit') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const body = await readJsonBody<Record<string, any>>(request);
+    const nextId = store.kycSubmissions.length
+      ? Math.max(...store.kycSubmissions.map((k) => k.id)) + 1
+      : 1;
+    const rawId = String(body.idNumber || '00000000');
+    const masked =
+      rawId.length <= 4
+        ? '****'
+        : `${rawId.slice(0, 2)}${'*'.repeat(Math.max(4, rawId.length - 6))}${rawId.slice(-4)}`;
+    const now = new Date().toISOString();
+    const submission = {
+      id: nextId,
+      userUid: actor.uid,
+      merchantId: body.merchantId ? Number(body.merchantId) : null,
+      provider: String(body.provider || 'verihubs') as any,
+      applicantId: `${String(body.provider || 'VERIHUBS').toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
+      documentType: String(body.documentType || 'ktp') as any,
+      maskedIdNumber: masked,
+      fullName: String(body.fullName || actor.fullName || 'Applicant'),
+      submissionMode: 'sandbox' as const,
+      status: 'in_review' as const,
+      riskScore: 10,
+      checksSummaryJson: JSON.stringify({ provider: body.provider || 'verihubs', mode: 'edge_sandbox' }),
+      webhookPayloadJson: '{}',
+      reviewedBy: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.kycSubmissions.unshift(submission as any);
+    return jsonResponse({ submission }, 201);
+  }
+
+  const kycReviewMatch = path.match(/^\/api\/kyc\/(\d+)\/review$/);
+  if (method === 'PATCH' && kycReviewMatch) {
+    const id = Number(kycReviewMatch[1]);
+    const sub = store.kycSubmissions.find((k) => k.id === id);
+    if (!sub) return jsonResponse({ error: 'KYC submission not found' }, 404);
+    const body = await readJsonBody<{ status?: string }>(request);
+    sub.status = (body.status === 'rejected' ? 'rejected' : 'verified') as any;
+    sub.reviewedBy = actor?.email || 'edge-admin';
+    sub.updatedAt = new Date().toISOString();
+    return jsonResponse({ submission: sub });
+  }
+
+  const kycWebhookMatch = path.match(/^\/api\/webhooks\/kyc\/([^/]+)$/);
+  if (method === 'POST' && kycWebhookMatch) {
+    const body = await readJsonBody<{ applicantId?: string; status?: string }>(request);
+    const sub = store.kycSubmissions.find((k) => k.applicantId === body.applicantId);
+    if (sub) {
+      sub.status = (body.status === 'rejected' ? 'rejected' : 'verified') as any;
+      sub.updatedAt = new Date().toISOString();
+    }
+    return jsonResponse({ received: true, submission: sub || null });
+  }
+
+  // 9. Public REST API v1 Keys Admin
+  if (method === 'GET' && path === '/api/api-keys') {
+    return jsonResponse({ keys: store.apiKeys.map((k) => ({ ...k, keyHash: '' })) });
+  }
+
+  if (method === 'POST' && path === '/api/api-keys') {
+    const body = await readJsonBody<{ label?: string; scopes?: string[] }>(request);
+    const rand = crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+    const rawSecretKey = `lns_live_edge_${rand}`;
+    const record: PublicApiKeyRecord = {
+      id: `key_${Date.now()}`,
+      label: String(body.label || 'Storefront Read-Only Key'),
+      prefix: rawSecretKey.slice(0, 14),
+      keyHash: 'edge_memory',
+      scopes: Array.isArray(body.scopes)
+        ? body.scopes
+        : ['read:studios', 'read:packages', 'read:portfolio', 'read:blog'],
+      createdBy: actor?.email || 'edge-admin',
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+      revoked: false,
+    };
+    store.apiKeys.unshift(record);
+    return jsonResponse({ key: record, rawSecretKey }, 201);
+  }
+
+  const apiKeyDelMatch = path.match(/^\/api\/api-keys\/([^/]+)$/);
+  if (method === 'DELETE' && apiKeyDelMatch) {
+    const id = decodeURIComponent(apiKeyDelMatch[1]);
+    const rec = store.apiKeys.find((k) => k.id === id);
+    if (!rec) return jsonResponse({ error: 'API key not found.' }, 404);
+    rec.revoked = true;
+    return jsonResponse({ key: rec });
+  }
+
+  // 10. Notifications, Drive Config & Payment Reminders
+  if (method === 'POST' && path === '/api/notifications/test') {
+    const body = await readJsonBody<{ channel?: string; recipient?: string; message?: string }>(request);
+    const channel = (body.channel === 'email' ? 'email' : 'whatsapp') as 'whatsapp' | 'email';
+    const notification = {
+      id: store.notificationsLog.length + 1,
+      bookingId: 0,
+      channel,
+      recipient: String(body.recipient || actor?.email || '+6281100009999'),
+      templateKey: 'admin_test_dispatch',
+      messagePreview: String(body.message || 'LensaStudio edge test dispatch'),
+      status: 'sent',
+      sentAt: new Date().toISOString(),
+    };
+    store.notificationsLog.unshift(notification);
+    return jsonResponse({ notification });
+  }
+
+  if (method === 'GET' && path === '/api/workers/payment-reminders') {
+    return jsonResponse({
+      schedule: {
+        enabled: true,
+        checkIntervalMinutes: 60,
+        lastRunAt: new Date().toISOString(),
+        lastRunSentCount: 0,
+        merchantRules: {},
+      },
+      pendingCount: store.bookings.filter((b) => b.status === 'pending_payment').length,
+    });
+  }
+
+  if (method === 'POST' && path === '/api/workers/payment-reminders/run') {
+    return jsonResponse({ sentCount: 0, checkedAt: new Date().toISOString(), mode: 'edge_memory' });
+  }
+
+  if (method === 'GET' && path === '/api/drive/config') {
+    let storage: any = {};
+    try {
+      storage = JSON.parse(store.platformSettings.storageConfigJson || '{}');
+    } catch {
+      storage = {};
+    }
+    return jsonResponse({
+      googleDriveBackup: storage.googleDriveBackup || { enabled: true, isPrivateAppDataBackup: true },
+      googleDriveCdn: storage.googleDriveCdn || { enabled: false },
+    });
+  }
+
+  if (method === 'PATCH' && path === '/api/drive/config') {
+    const body = await readJsonBody<Record<string, any>>(request);
+    let storage: any = {};
+    try {
+      storage = JSON.parse(store.platformSettings.storageConfigJson || '{}');
+    } catch {
+      storage = {};
+    }
+    storage.googleDriveBackup = { ...(storage.googleDriveBackup || {}), ...(body.googleDriveBackup || {}) };
+    storage.googleDriveCdn = { ...(storage.googleDriveCdn || {}), ...(body.googleDriveCdn || {}) };
+    store.platformSettings.storageConfigJson = JSON.stringify(storage);
+    return jsonResponse({
+      googleDriveBackup: storage.googleDriveBackup,
+      googleDriveCdn: storage.googleDriveCdn,
+    });
+  }
+
+  if (method === 'GET' && path === '/api/drive/cdn-auth') {
+    return jsonResponse({
+      status: { linked: false, authMode: 'none', linkedCdnEmail: '', linkedAt: '', isPersistent: false },
+    });
+  }
+
+  // 11. Support Tickets
   if (method === 'GET' && path === '/api/tickets') {
     const code = (url.searchParams.get('ticketCode') || '').trim().toLowerCase();
     const withMessages = store.supportTickets.map((t) => ({
@@ -685,7 +1645,6 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     const body = await readJsonBody<Record<string, any>>(request);
     const subject = String(body.subject || '').trim();
     const initialMessage = String(body.message || '').trim();
-    const actor = parseBearerUser(request, store);
     const requesterEmail = String(body.requesterEmail || actor?.email || '').trim();
     if (!subject || !initialMessage || !requesterEmail) {
       return jsonResponse(
@@ -736,7 +1695,6 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     const body = await readJsonBody<{ message?: string; senderName?: string }>(request);
     const text = String(body.message || '').trim();
     if (!text) return jsonResponse({ error: 'Message required' }, 400);
-    const actor = parseBearerUser(request, store);
     const now = new Date().toISOString();
     const added = {
       id: store.ticketMessages.length
@@ -773,7 +1731,48 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     });
   }
 
-  // Blog Interactions
+  // 12. Blog Posts, Comments, Moderation, Reactions & Ratings
+  if (method === 'POST' && path === '/api/blog/posts') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const body = await readJsonBody<Record<string, any>>(request);
+    const title = String(body.title || '').trim();
+    if (!title) return jsonResponse({ error: 'Article title is required.' }, 400);
+    const nextId = store.blogPosts.length ? Math.max(...store.blogPosts.map((p) => p.id)) + 1 : 1;
+    const now = new Date().toISOString();
+    const post = {
+      id: nextId,
+      merchantId: body.merchantId ? Number(body.merchantId) : null,
+      slug:
+        String(body.slug || title)
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '') || `post-${nextId}`,
+      title,
+      excerpt: String(body.excerpt || title).slice(0, 220),
+      content: String(body.content || ''),
+      coverUrl: String(body.coverUrl || '/src/assets/images/hero_editorial_studio_1795157744580.jpg'),
+      category: String(body.category || 'Studio News') as any,
+      authorUid: actor.uid,
+      authorName: actor.fullName,
+      authorRole: actor.role,
+      status: body.status === 'draft' ? ('draft' as const) : ('published' as const),
+      publishedAt: now,
+      createdAt: now,
+    };
+    store.blogPosts.unshift(post);
+    return jsonResponse({ post }, 201);
+  }
+
+  const blogPatchMatch = path.match(/^\/api\/blog\/posts\/(\d+)$/);
+  if (method === 'PATCH' && blogPatchMatch) {
+    const id = Number(blogPatchMatch[1]);
+    const post = store.blogPosts.find((p) => p.id === id);
+    if (!post) return jsonResponse({ error: 'Article not found' }, 404);
+    const body = await readJsonBody<{ status?: string }>(request);
+    post.status = body.status === 'draft' ? 'draft' : 'published';
+    return jsonResponse({ post });
+  }
+
   const blogReactMatch = path.match(/^\/api\/blog\/posts\/(\d+)\/react$/);
   if (method === 'POST' && blogReactMatch) {
     const postId = Number(blogReactMatch[1]);
@@ -781,7 +1780,6 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     const reactionType = ['like', 'helpful', 'clap'].includes(String(body.reactionType))
       ? String(body.reactionType)
       : 'like';
-    const actor = parseBearerUser(request, store);
     const actorUid = actor?.uid || body.clientKey || 'edge-reader';
     const existingIdx = store.blogReactions.findIndex(
       (r) => r.postId === postId && r.actorUid === actorUid && r.reactionType === reactionType
@@ -809,7 +1807,6 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
       request
     );
     const stars = Math.min(5, Math.max(1, Number(body.rating || 5)));
-    const actor = parseBearerUser(request, store);
     const actorUid = actor?.uid || body.clientKey || 'edge-rater';
     const existing = store.blogRatings.find((r) => r.postId === postId && r.actorUid === actorUid);
     if (existing) {
@@ -841,7 +1838,6 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     }>(request);
     const content = String(body.content || '').trim();
     if (!content) return jsonResponse({ error: 'Comment text cannot be empty.' }, 400);
-    const actor = parseBearerUser(request, store);
     const comment = {
       id: store.blogComments.length
         ? Math.max(...store.blogComments.map((c) => c.id)) + 1
@@ -861,7 +1857,25 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     return jsonResponse({ comment, policyApplied: 'instant_publish' }, 201);
   }
 
-  // AI Endpoints (Optional GEMINI_API_KEY + Graceful FAQ fallback)
+  const commentModMatch = path.match(/^\/api\/blog\/comments\/(\d+)\/moderate$/);
+  if (method === 'PATCH' && commentModMatch) {
+    const id = Number(commentModMatch[1]);
+    const c = store.blogComments.find((x) => x.id === id);
+    if (!c) return jsonResponse({ error: 'Comment not found' }, 404);
+    const body = await readJsonBody<{ status?: string }>(request);
+    c.status = body.status === 'rejected' ? 'rejected' : 'approved';
+    c.moderatedBy = actor?.email || 'edge-mod';
+    return jsonResponse({ comment: c });
+  }
+
+  const commentDelMatch = path.match(/^\/api\/blog\/comments\/(\d+)$/);
+  if (method === 'DELETE' && commentDelMatch) {
+    const id = Number(commentDelMatch[1]);
+    store.blogComments = store.blogComments.filter((c) => c.id !== id);
+    return jsonResponse({ deleted: true, id });
+  }
+
+  // 13. AI Endpoints (Optional GEMINI_API_KEY + Graceful Fallback)
   if (method === 'POST' && path === '/api/ai/gemma-faq') {
     const body = await readJsonBody<{ question?: string; language?: string }>(request);
     const question = String(body.question || '').trim();
@@ -890,7 +1904,31 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     return jsonResponse({ ...answer, sources: [] });
   }
 
-  // Public REST API v1 Read-Only Fallback
+  if (method === 'POST' && path === '/api/ai/venue-search') {
+    const body = await readJsonBody<{ query?: string }>(request);
+    const venues = store.merchants.map((m) => ({
+      name: `${m.studioName} — ${m.city}`,
+      address: m.address,
+      latitude: m.latitude,
+      longitude: m.longitude,
+    }));
+    return jsonResponse({
+      text: `Studio & venue suggestions matching "${String(body.query || 'studio')}": ${venues.map((v) => v.name).join(', ')}.`,
+      places: venues,
+    });
+  }
+
+  if (method === 'POST' && path === '/api/ai/moodboard') {
+    return jsonResponse(
+      {
+        error:
+          'AI Moodboard image generation requires a Node backend with GEMINI_API_KEY (billing enabled). Configure ORIGIN_URL in Cloudflare Worker Variables/Secrets to enable image synthesis.',
+      },
+      501
+    );
+  }
+
+  // 14. Public REST API v1 Read-Only
   if (method === 'GET' && path === '/api/v1/studios') {
     return jsonResponse({ version: 'v1', count: store.merchants.length, data: store.merchants });
   }
@@ -911,7 +1949,7 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
 
   return jsonResponse(
     {
-      error: `Endpoint ${method} ${path} requires a full Node backend origin. Configure ORIGIN_URL in Cloudflare Worker Variables/Secrets to enable this operation.`,
+      error: `Endpoint ${method} ${path} requires a full Node backend origin. Add ORIGIN_URL in Cloudflare Worker Variables/Secrets for persistent Production features.`,
       edgeFallback: true,
     },
     404
