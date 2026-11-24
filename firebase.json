@@ -1,0 +1,8 @@
+{
+  "firestore": {
+    "databaseId": "ai-studio-debugevaluatelen-b2fcd989-1043-4eb8-ae85-0843ca22d35e",
+    "rules": "firestore.rules",
+    "edition": "ENTERPRISE",
+    "dataAccessMode": "FIRESTORE_NATIVE"
+  }
+}

@@ -1,0 +1,382 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator membership document used for zero-trust RBAC lookups in Firestore security rules.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedBy": {
+          "type": "string",
+          "description": "UID of the super administrator who granted admin privileges.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the admin record was created."
+        }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    },
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Publicly visible non-PII user profile isolated under users/{userId}/public/{docId}.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "avatarUrl": {
+          "type": "string",
+          "description": "Public avatar URL.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "role": {
+          "type": "string",
+          "description": "Immutable public role badge (always customer on self-registration).",
+          "enum": ["customer", "business_owner", "staff", "admin", "super_admin"],
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "avatarUrl", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Strictly isolated PII document under users/{userId}/private/{docId} accessible only to the owner or an admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified user email address (PII).",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "preferredLang": {
+          "type": "string",
+          "description": "Preferred UI language code.",
+          "enum": ["id", "en"],
+          "minLength": 2,
+          "maxLength": 5
+        },
+        "preferredCurrency": {
+          "type": "string",
+          "description": "Preferred currency code.",
+          "enum": ["IDR", "USD"],
+          "minLength": 3,
+          "maxLength": 3
+        },
+        "kycStatus": {
+          "type": "string",
+          "description": "Identity verification state.",
+          "enum": ["unverified", "pending", "verified", "rejected"],
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["uid", "email", "preferredLang", "preferredCurrency", "kycStatus", "createdAt", "updatedAt"]
+    },
+    "MerchantStudio": {
+      "title": "MerchantStudio",
+      "description": "Photography studio or merchant tenant record.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the studio owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slug": {
+          "type": "string",
+          "description": "URL-safe studio slug.",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studioName": {
+          "type": "string",
+          "description": "Display name of the photography studio.",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "tagline": {
+          "type": "string",
+          "description": "Editorial tagline of the studio.",
+          "minLength": 2,
+          "maxLength": 240
+        },
+        "city": {
+          "type": "string",
+          "description": "City where the studio operates.",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether the studio is active and discoverable."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["ownerUid", "slug", "studioName", "tagline", "city", "isActive", "createdAt", "updatedAt"]
+    },
+    "StudioPackage": {
+      "title": "StudioPackage",
+      "description": "Photography package sub-resource belonging to a MerchantStudio.",
+      "type": "object",
+      "properties": {
+        "merchantId": {
+          "type": "string",
+          "description": "Parent merchant document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the parent merchant owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Package title.",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "category": {
+          "type": "string",
+          "description": "Photography package category.",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "description": {
+          "type": "string",
+          "description": "Package deliverables description.",
+          "minLength": 2,
+          "maxLength": 1000
+        },
+        "durationMinutes": {
+          "type": "number",
+          "description": "Session duration in minutes."
+        },
+        "priceIdr": {
+          "type": "number",
+          "description": "Price in IDR."
+        },
+        "priceUsd": {
+          "type": "number",
+          "description": "Price in USD."
+        },
+        "isFeatured": {
+          "type": "boolean",
+          "description": "Whether the package is highlighted on the studio page."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": [
+        "merchantId",
+        "ownerUid",
+        "title",
+        "category",
+        "description",
+        "durationMinutes",
+        "priceIdr",
+        "priceUsd",
+        "isFeatured",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudioBooking": {
+      "title": "StudioBooking",
+      "description": "Customer photography session booking record with terminal state locking.",
+      "type": "object",
+      "properties": {
+        "customerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the customer who created the booking.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "merchantId": {
+          "type": "string",
+          "description": "Target merchant document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "packageId": {
+          "type": "string",
+          "description": "Target package document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionDate": {
+          "type": "string",
+          "description": "Scheduled date string (YYYY-MM-DD).",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "sessionTime": {
+          "type": "string",
+          "description": "Scheduled time string (HH:MM).",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^[0-9]{2}:[0-9]{2}$"
+        },
+        "locationAddress": {
+          "type": "string",
+          "description": "Shoot location or studio room address.",
+          "minLength": 2,
+          "maxLength": 300
+        },
+        "notes": {
+          "type": "string",
+          "description": "Customer creative brief and notes.",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "status": {
+          "type": "string",
+          "description": "Lifecycle status of the booking. Terminal states: completed, cancelled.",
+          "enum": ["pending", "confirmed", "completed", "cancelled"],
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "totalAmountIdr": {
+          "type": "number",
+          "description": "Total booking amount in IDR."
+        },
+        "currency": {
+          "type": "string",
+          "description": "Payment currency code.",
+          "enum": ["IDR", "USD"],
+          "minLength": 3,
+          "maxLength": 3
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": [
+        "customerUid",
+        "merchantId",
+        "packageId",
+        "sessionDate",
+        "sessionTime",
+        "locationAddress",
+        "notes",
+        "status",
+        "totalAmountIdr",
+        "currency",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted administrator registry for zero-trust role checks."
+    },
+    "/users/{userId}/public/{docId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public non-PII user profile documents."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Strictly isolated user PII documents accessible only by the owner or an admin."
+    },
+    "/merchants/{merchantId}": {
+      "schema": { "$ref": "#/entities/MerchantStudio" },
+      "description": "Photography studio merchant profiles."
+    },
+    "/merchants/{merchantId}/packages/{packageId}": {
+      "schema": { "$ref": "#/entities/StudioPackage" },
+      "description": "Photography packages subcollection synced to the parent merchant via Master Gate."
+    },
+    "/bookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/StudioBooking" },
+      "description": "Customer photography bookings with owner/merchant access and terminal state locking."
+    }
+  }
+}

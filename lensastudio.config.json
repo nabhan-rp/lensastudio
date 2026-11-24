@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "appName": "LensaStudio",
+  "deployment": {
+    "target": "auto",
+    "defaultMode": "demo"
+  },
+  "database": {
+    "driver": "auto",
+    "fallbackDriver": "json_fallback",
+    "strictSqlInProduction": true
+  },
+  "storage": {
+    "driver": "auto",
+    "backupDriver": "google_drive_backup",
+    "localUploadDir": "data/uploads",
+    "localBackupDir": "data/backups",
+    "cdnBaseUrl": ""
+  }
+}

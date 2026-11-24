@@ -1,0 +1,369 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // GLOBAL SAFETY NET (Default-Deny Catch-All)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // PHASE 3: HARDENED GLOBAL PRIMITIVES
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'nabhanraflipratama.scout@gmail.com';
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        isBootstrappedAdmin() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINTS (Pillar 2: The "Anti-Update-Gap")
+    // =========================================================================
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'grantedBy', 'createdAt']) &&
+        isValidId(data.uid) &&
+        isValidId(data.grantedBy) &&
+        data.grantedBy == request.auth.uid &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserPublicProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'avatarUrl', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'avatarUrl', 'role', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.avatarUrl is string && data.avatarUrl.size() <= 500 &&
+        data.role is string && data.role.size() >= 1 && data.role.size() <= 32 &&
+        (data.role == 'customer' || data.role == 'business_owner' || data.role == 'staff' || data.role == 'admin' || data.role == 'super_admin') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email', 'preferredLang', 'preferredCurrency', 'kycStatus', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'preferredLang', 'preferredCurrency', 'kycStatus', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.preferredLang is string && data.preferredLang.size() >= 2 && data.preferredLang.size() <= 5 &&
+        (data.preferredLang == 'id' || data.preferredLang == 'en') &&
+        data.preferredCurrency is string && data.preferredCurrency.size() == 3 &&
+        (data.preferredCurrency == 'IDR' || data.preferredCurrency == 'USD') &&
+        data.kycStatus is string && data.kycStatus.size() >= 1 && data.kycStatus.size() <= 24 &&
+        (data.kycStatus == 'unverified' || data.kycStatus == 'pending' || data.kycStatus == 'verified' || data.kycStatus == 'rejected') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMerchantStudio(data) {
+      return data.keys().hasAll(['ownerUid', 'slug', 'studioName', 'tagline', 'city', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'slug', 'studioName', 'tagline', 'city', 'isActive', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.slug is string && data.slug.size() >= 2 && data.slug.size() <= 80 && data.slug.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.studioName is string && data.studioName.size() >= 2 && data.studioName.size() <= 140 &&
+        data.tagline is string && data.tagline.size() >= 2 && data.tagline.size() <= 240 &&
+        data.city is string && data.city.size() >= 2 && data.city.size() <= 80 &&
+        data.isActive is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudioPackage(data) {
+      return data.keys().hasAll(['merchantId', 'ownerUid', 'title', 'category', 'description', 'durationMinutes', 'priceIdr', 'priceUsd', 'isFeatured', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['merchantId', 'ownerUid', 'title', 'category', 'description', 'durationMinutes', 'priceIdr', 'priceUsd', 'isFeatured', 'createdAt', 'updatedAt']) &&
+        isValidId(data.merchantId) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 140 &&
+        data.category is string && data.category.size() >= 2 && data.category.size() <= 64 &&
+        data.description is string && data.description.size() >= 2 && data.description.size() <= 1000 &&
+        data.durationMinutes is int && data.durationMinutes >= 15 && data.durationMinutes <= 1440 &&
+        data.priceIdr is int && data.priceIdr >= 0 &&
+        data.priceUsd is int && data.priceUsd >= 0 &&
+        data.isFeatured is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudioBooking(data) {
+      return data.keys().hasAll(['customerUid', 'merchantId', 'packageId', 'sessionDate', 'sessionTime', 'locationAddress', 'notes', 'status', 'totalAmountIdr', 'currency', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['customerUid', 'merchantId', 'packageId', 'sessionDate', 'sessionTime', 'locationAddress', 'notes', 'status', 'totalAmountIdr', 'currency', 'createdAt', 'updatedAt']) &&
+        isValidId(data.customerUid) &&
+        data.customerUid == request.auth.uid &&
+        isValidId(data.merchantId) &&
+        isValidId(data.packageId) &&
+        data.sessionDate is string && data.sessionDate.size() == 10 && data.sessionDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.sessionTime is string && data.sessionTime.size() == 5 && data.sessionTime.matches('^[0-9]{2}:[0-9]{2}$') &&
+        data.locationAddress is string && data.locationAddress.size() >= 2 && data.locationAddress.size() <= 300 &&
+        data.notes is string && data.notes.size() <= 1000 &&
+        data.status is string && data.status.size() >= 1 && data.status.size() <= 24 &&
+        (data.status == 'pending' || data.status == 'confirmed' || data.status == 'completed' || data.status == 'cancelled') &&
+        data.totalAmountIdr is int && data.totalAmountIdr >= 0 &&
+        data.currency is string && data.currency.size() == 3 &&
+        (data.currency == 'IDR' || data.currency == 'USD') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // 1. /admins/{adminUid}
+    // =========================================================================
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow list: if false;
+      allow create: if isAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminRecord(incoming()) &&
+        incoming().uid == adminUid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(adminUid);
+    }
+
+    // =========================================================================
+    // 2. /users/{userId}/public/{docId} (Split Collection - Non-PII Profile)
+    // =========================================================================
+    match /users/{userId}/public/{docId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(docId);
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidId(docId) &&
+        isOwner(userId) &&
+        isValidUserPublicProfile(incoming()) &&
+        incoming().uid == userId &&
+        incoming().role == 'customer' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidId(docId) &&
+        isValidUserPublicProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId) && isValidId(docId);
+    }
+
+    // =========================================================================
+    // 3. /users/{userId}/private/{docId} (PII Isolation + Atomicity Guarantee)
+    // =========================================================================
+    match /users/{userId}/private/{docId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidId(docId) &&
+        isOwner(userId) &&
+        isValidUserPrivateInfo(incoming()) &&
+        incoming().uid == userId &&
+        incoming().kycStatus == 'unverified' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/users/$(userId)/public/profile);
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidId(docId) &&
+        isValidUserPrivateInfo(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().email == existing().email &&
+            incoming().kycStatus == existing().kycStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['preferredLang', 'preferredCurrency', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId) && isValidId(docId);
+    }
+
+    // =========================================================================
+    // 4. /merchants/{merchantId}
+    // =========================================================================
+    match /merchants/{merchantId} {
+      allow get: if isValidId(merchantId) && (
+        existing().isActive == true ||
+        (isSignedIn() && existing().ownerUid == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if existing().isActive == true ||
+        (isSignedIn() && existing().ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(merchantId) &&
+        isValidMerchantStudio(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)/public/profile);
+      allow update: if isVerifiedUser() &&
+        isValidId(merchantId) &&
+        isValidMerchantStudio(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().slug == existing().slug &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['studioName', 'tagline', 'city', 'isActive', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(merchantId);
+
+      // =======================================================================
+      // 5. /merchants/{merchantId}/packages/{packageId} (Pillar 1: Master Gate)
+      // =======================================================================
+      match /packages/{packageId} {
+        allow get: if isValidId(merchantId) && isValidId(packageId) && (
+          get(/databases/$(database)/documents/merchants/$(merchantId)).data.isActive == true ||
+          (isSignedIn() && get(/databases/$(database)/documents/merchants/$(merchantId)).data.ownerUid == request.auth.uid) ||
+          isAdmin()
+        );
+        allow list: if isValidId(merchantId) && (
+          existing().isFeatured == true ||
+          (isSignedIn() && existing().ownerUid == request.auth.uid)
+        );
+        allow create: if isVerifiedUser() &&
+          isValidId(merchantId) &&
+          isValidId(packageId) &&
+          isValidStudioPackage(incoming()) &&
+          incoming().merchantId == merchantId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/merchants/$(merchantId)) &&
+          get(/databases/$(database)/documents/merchants/$(merchantId)).data.ownerUid == request.auth.uid;
+        allow update: if isVerifiedUser() &&
+          isValidId(merchantId) &&
+          isValidId(packageId) &&
+          isValidStudioPackage(incoming()) &&
+          incoming().merchantId == existing().merchantId &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/merchants/$(merchantId)) && (
+            isAdmin() ||
+            (
+              get(/databases/$(database)/documents/merchants/$(merchantId)).data.ownerUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'title',
+                'category',
+                'description',
+                'durationMinutes',
+                'priceIdr',
+                'priceUsd',
+                'isFeatured',
+                'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isVerifiedUser() &&
+          isValidId(merchantId) &&
+          isValidId(packageId) && (
+            isAdmin() ||
+            (
+              exists(/databases/$(database)/documents/merchants/$(merchantId)) &&
+              get(/databases/$(database)/documents/merchants/$(merchantId)).data.ownerUid == request.auth.uid
+            )
+          );
+      }
+    }
+
+    // =========================================================================
+    // 6. /bookings/{bookingId} (Terminal State Locking + Query Enforcer)
+    // =========================================================================
+    match /bookings/{bookingId} {
+      allow get: if isSignedIn() && isValidId(bookingId) && (
+        existing().customerUid == request.auth.uid ||
+        (
+          exists(/databases/$(database)/documents/merchants/$(existing().merchantId)) &&
+          get(/databases/$(database)/documents/merchants/$(existing().merchantId)).data.ownerUid == request.auth.uid
+        ) ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && existing().customerUid == request.auth.uid;
+      allow create: if isVerifiedUser() &&
+        isValidId(bookingId) &&
+        isValidStudioBooking(incoming()) &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/merchants/$(incoming().merchantId)) &&
+        exists(/databases/$(database)/documents/merchants/$(incoming().merchantId)/packages/$(incoming().packageId));
+      allow update: if isVerifiedUser() &&
+        isValidId(bookingId) &&
+        isValidStudioBooking(incoming()) &&
+        incoming().customerUid == existing().customerUid &&
+        incoming().merchantId == existing().merchantId &&
+        incoming().packageId == existing().packageId &&
+        incoming().totalAmountIdr == existing().totalAmountIdr &&
+        incoming().currency == existing().currency &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().status != 'completed' &&
+            existing().status != 'cancelled' && (
+              // Action 1: Customer updates creative brief notes or cancels while pending
+              (
+                existing().customerUid == request.auth.uid &&
+                existing().status == 'pending' &&
+                (incoming().status == 'pending' || incoming().status == 'cancelled') &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'status', 'updatedAt'])
+              ) ||
+              // Action 2: Customer reschedules date/time while pending
+              (
+                existing().customerUid == request.auth.uid &&
+                existing().status == 'pending' &&
+                incoming().status == 'pending' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['sessionDate', 'sessionTime', 'locationAddress', 'updatedAt'])
+              )
+            )
+          )
+        );
+      allow delete: if isAdmin() && isValidId(bookingId);
+    }
+  }
+}

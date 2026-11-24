@@ -1,0 +1,52 @@
+<?php
+/**
+ * LensaStudio — Automated SMTP Email & WhatsApp Notification Relay
+ * Rename to `smtp_whatsapp_relay.php` on self-hosted PHP environments.
+ */
+declare(strict_types=1);
+
+header('Content-Type: application/json; charset=utf-8');
+
+$body = json_decode(file_get_contents('php://input') ?: '{}', true);
+$channel = (string) ($body['channel'] ?? 'whatsapp');
+$recipient = trim((string) ($body['recipient'] ?? ''));
+$message = trim((string) ($body['message'] ?? ''));
+
+if ($recipient === '' || $message === '') {
+    http_response_code(400);
+    echo json_encode(['error' => 'recipient and message are required']);
+    exit;
+}
+
+if ($channel === 'whatsapp') {
+    $waEndpoint = getenv('WHATSAPP_API_ENDPOINT') ?: '';
+    $waToken = getenv('WHATSAPP_API_TOKEN') ?: '';
+    if ($waEndpoint === '') {
+        echo json_encode(['status' => 'simulated', 'reason' => 'WHATSAPP_API_ENDPOINT not set']);
+        exit;
+    }
+    $ch = curl_init($waEndpoint);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST => true,
+        CURLOPT_HTTPHEADER => [
+            'Content-Type: application/json',
+            'Authorization: Bearer ' . $waToken,
+        ],
+        CURLOPT_POSTFIELDS => json_encode([
+            'target' => $recipient,
+            'message' => $message,
+        ]),
+    ]);
+    $out = curl_exec($ch);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE) ?: 200;
+    curl_close($ch);
+    http_response_code($code);
+    echo $out ?: json_encode(['status' => 'sent']);
+    exit;
+}
+
+$subject = (string) ($body['subject'] ?? 'LensaStudio Booking Notification');
+$headers = 'From: ' . (getenv('SMTP_FROM') ?: 'bookings@lensastudio.id') . "\r\n";
+$sent = @mail($recipient, $subject, $message, $headers);
+echo json_encode(['status' => $sent ? 'sent' : 'queued']);
