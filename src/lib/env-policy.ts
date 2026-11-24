@@ -1,3 +1,8 @@
+import type {
+  ActiveDbEngine,
+  ActiveStorageEngine,
+  ConfigSourceType,
+} from './runtime-config.ts';
 import type { AppEnvironmentMode, EnvironmentPolicy } from '../types/platform.ts';
 
 export const VALID_ENV_MODES: AppEnvironmentMode[] = [
@@ -29,7 +34,9 @@ export function isAppEnvLocked(): boolean {
 
 export function resolveEnvironmentPolicy(
   persistedMode?: string | null,
-  dbDriverActive: 'postgresql' | 'json_fallback' = 'postgresql'
+  dbDriverActive: ActiveDbEngine = 'postgresql',
+  storageDriverActive?: ActiveStorageEngine,
+  configSource?: ConfigSourceType
 ): EnvironmentPolicy {
   const bootEnv = getBootAppEnv();
   const envLocked = isAppEnvLocked();
@@ -54,6 +61,8 @@ export function resolveEnvironmentPolicy(
         enforceStrictAdminRbac: true,
         exposeVerboseErrors: false,
         dbDriverActive,
+        storageDriverActive,
+        configSource,
       };
     case 'staging':
       return {
@@ -68,6 +77,8 @@ export function resolveEnvironmentPolicy(
         enforceStrictAdminRbac: true,
         exposeVerboseErrors: false,
         dbDriverActive,
+        storageDriverActive,
+        configSource,
       };
     case 'development':
       return {
@@ -82,6 +93,8 @@ export function resolveEnvironmentPolicy(
         enforceStrictAdminRbac: false,
         exposeVerboseErrors: true,
         dbDriverActive,
+        storageDriverActive,
+        configSource,
       };
     case 'demo':
     default:
@@ -97,6 +110,8 @@ export function resolveEnvironmentPolicy(
         enforceStrictAdminRbac: false,
         exposeVerboseErrors: true,
         dbDriverActive,
+        storageDriverActive,
+        configSource,
       };
   }
 }

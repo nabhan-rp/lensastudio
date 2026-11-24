@@ -163,10 +163,97 @@ import {
   resolveServerCdnAccessToken,
   sanitizeStorageConfigJsonForClient,
 } from '../lib/encrypted-vault.ts';
+import {
+  normalizeDbDriverSelection,
+  sanitizeStorageKey,
+  type SystemCapabilities,
+} from '../lib/runtime-config.ts';
+import {
+  deleteNodeStorageObject,
+  listNodeStorageFiles,
+  readLensaConfigFile,
+  readNodeStorageObject,
+  resolveActiveNodeStorageEngine,
+  uploadToNodeStorage,
+} from './storage-driver.ts';
 import { apiV1Router } from './api-v1.ts';
 
 export const apiRouter = express.Router();
 apiRouter.use('/v1', apiV1Router);
+
+async function buildNodeSystemCapabilities(): Promise<SystemCapabilities> {
+  const [policy, rawStorageJson, platformRow] = await Promise.all([
+    getActiveEnvironmentPolicy(),
+    getRawStorageConfigJson().catch(() => '{}'),
+    getPlatformSettingsRecord().catch(() => null),
+  ]);
+  const storageMeta = resolveActiveNodeStorageEngine(rawStorageJson);
+  const cfgFile = readLensaConfigFile();
+
+  let dbCfgDriver = '';
+  try {
+    const parsedDb = platformRow?.dbEndpointsJson ? JSON.parse(platformRow.dbEndpointsJson) : {};
+    dbCfgDriver = String(parsedDb.activeDriver || '');
+  } catch {
+    dbCfgDriver = '';
+  }
+
+  const envDbDriver = process.env.DB_DRIVER || '';
+  const fileDbDriver = cfgFile.database?.driver || '';
+  const configuredDbDriver = normalizeDbDriverSelection(
+    envDbDriver || dbCfgDriver || fileDbDriver || 'auto'
+  );
+  const configSource =
+    envDbDriver || process.env.STORAGE_DRIVER
+      ? 'env'
+      : storageMeta.source !== 'default'
+        ? storageMeta.source
+        : fileDbDriver || cfgFile.storage?.driver
+          ? 'config_file'
+          : 'default';
+
+  const hasPostgres = policy.dbDriverActive === 'postgresql';
+  const hasS3Credentials = Boolean(
+    (process.env.S3_ENDPOINT || '').trim() &&
+      (process.env.S3_BUCKET || '').trim() &&
+      (process.env.S3_ACCESS_KEY_ID || '').trim() &&
+      (process.env.S3_SECRET_ACCESS_KEY || '').trim()
+  );
+  const hasGoogleDriveVault = Boolean(extractPublicVaultStatus(rawStorageJson).linked);
+
+  return {
+    runtime: 'node_express',
+    deploymentPosture: hasPostgres ? 'node_postgresql' : 'node_json_fallback',
+    configSource,
+    configuredDbDriver,
+    activeDbEngine: policy.dbDriverActive,
+    dbPersistent: hasPostgres,
+    canSwitchEnvironmentMode: !policy.envLocked,
+    configuredStorageDriver: storageMeta.configured,
+    activeStorageEngine: storageMeta.active,
+    availableDbDrivers: hasPostgres ? ['postgresql', 'json_fallback'] : ['json_fallback'],
+    availableStorageDrivers: [
+      ...(hasS3Credentials ? (['cloudflare_r2', 's3_minio'] as const) : []),
+      ...(hasGoogleDriveVault ? (['google_drive'] as const) : []),
+      'local_disk',
+    ],
+    bindings: {
+      hasOriginUrl: false,
+      hasPostgres,
+      hasD1: false,
+      hasR2: false,
+      hasS3Credentials,
+      hasGoogleDriveVault,
+      hasLocalDisk: true,
+      hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+      hasCronTriggers: true,
+    },
+    cronStatus: {
+      supported: true,
+      lastSweepAt: new Date().toISOString(),
+    },
+  };
+}
 
 function resolveHttpErrorStatus(error: any, defaultStatus = 500): number {
   if (error instanceof StrictSqlUnavailableError || error?.status === 503) return 503;
@@ -245,6 +332,17 @@ apiRouter.get('/health', async (_req, res) => {
   }
 });
 
+apiRouter.get('/system/capabilities', async (_req, res) => {
+  try {
+    const capabilities = await buildNodeSystemCapabilities();
+    res.json(capabilities);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to inspect system capabilities',
+    });
+  }
+});
+
 apiRouter.get('/environment', async (_req, res) => {
   try {
     const policy = await getActiveEnvironmentPolicy();
@@ -309,8 +407,21 @@ apiRouter.get('/bootstrap', optionalAuth, async (req, res) => {
   try {
     const requestedHost = String(req.get('x-forwarded-host') || req.get('host') || '');
     const previewDomainQuery = String(req.query.tenant_domain || '');
-    const data = await getBootstrapData({ requestedHost, previewDomainQuery });
-    res.json(data);
+    const [data, systemCapabilities] = await Promise.all([
+      getBootstrapData({ requestedHost, previewDomainQuery }),
+      buildNodeSystemCapabilities().catch(() => undefined),
+    ]);
+    res.json({
+      ...data,
+      systemCapabilities,
+      environmentPolicy: data.environmentPolicy
+        ? {
+            ...data.environmentPolicy,
+            storageDriverActive: systemCapabilities?.activeStorageEngine,
+            configSource: systemCapabilities?.configSource,
+          }
+        : data.environmentPolicy,
+    });
   } catch (error: any) {
     console.error('Bootstrap fetch failed:', error);
     res.status(resolveHttpErrorStatus(error)).json({
@@ -384,7 +495,7 @@ apiRouter.post('/auth/demo-login', async (req, res) => {
       preset.staffDepartment,
       preset.assignedMerchantId
     );
-    const token = signDemoSessionToken(preset);
+    const token = await signDemoSessionToken(preset);
 
     await appendAuditLog({
       actorUid: preset.uid,
@@ -1867,6 +1978,130 @@ apiRouter.delete('/drive/cdn/files/:fileId', requireAuth, async (req: AuthReques
     res.json(result);
   } catch (error: any) {
     res.status(500).json({ error: error?.message || 'Failed to delete CDN file' });
+  }
+});
+
+// ==================== HYBRID OBJECT STORAGE (R2 / S3 / MINIO / LOCAL DISK) ====================
+
+apiRouter.get('/storage/status', async (_req, res) => {
+  try {
+    const capabilities = await buildNodeSystemCapabilities();
+    res.json({
+      activeDriver: capabilities.activeStorageEngine,
+      configuredDriver: capabilities.configuredStorageDriver,
+      availableDrivers: capabilities.availableStorageDrivers,
+      bindings: capabilities.bindings,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to read storage driver status',
+    });
+  }
+});
+
+apiRouter.get('/storage/files', requireAuth, async (_req, res) => {
+  try {
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const files = await listNodeStorageFiles(rawStorageJson);
+    const capabilities = await buildNodeSystemCapabilities();
+    res.json({
+      activeDriver: capabilities.activeStorageEngine,
+      files,
+    });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to list storage objects',
+    });
+  }
+});
+
+apiRouter.post('/storage/upload', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const body = req.body || {};
+    const fileName = String(body.fileName || body.filename || '').trim();
+    const contentBase64 = String(body.contentBase64 || '').trim();
+    const mimeType = String(body.mimeType || body.contentType || 'application/octet-stream');
+    if (!fileName || !contentBase64) {
+      return res.status(400).json({ error: 'fileName and contentBase64 are required.' });
+    }
+    const cleanBase64 = contentBase64.includes(',')
+      ? contentBase64.split(',').pop() || ''
+      : contentBase64;
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const file = await uploadToNodeStorage({
+      storageConfigJson: rawStorageJson,
+      filename: fileName,
+      contentType: mimeType,
+      buffer,
+      merchantId: body.merchantId ? Number(body.merchantId) : null,
+      bookingId: body.bookingId ? Number(body.bookingId) : null,
+      uploadedBy: req.user!.email || req.user!.uid,
+      preferredDriver: body.driver,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'user',
+      actorRole: 'admin',
+      action: 'HYBRID_STORAGE_OBJECT_UPLOADED',
+      resourceType: 'storage_object',
+      resourceId: file.key,
+      metadata: { driver: file.driver, size: file.size, url: file.url },
+      ipAddress: req.ip,
+    }).catch(() => {});
+
+    res.status(201).json({ file });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to upload storage object',
+    });
+  }
+});
+
+apiRouter.delete('/storage/files/:key', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const key = sanitizeStorageKey(String(req.params.key || ''));
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const deleted = await deleteNodeStorageObject({
+      storageConfigJson: rawStorageJson,
+      key,
+    });
+    if (!deleted) {
+      return res.status(404).json({ error: 'Storage object not found.' });
+    }
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'HYBRID_STORAGE_OBJECT_DELETED',
+      resourceType: 'storage_object',
+      resourceId: key,
+      ipAddress: req.ip,
+    }).catch(() => {});
+    res.json({ deleted: true, key });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to delete storage object',
+    });
+  }
+});
+
+apiRouter.get('/cdn/media/:key', async (req, res) => {
+  try {
+    const key = sanitizeStorageKey(String(req.params.key || ''));
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const found = await readNodeStorageObject({ storageConfigJson: rawStorageJson, key });
+    if (!found) {
+      return res.status(404).json({ error: 'Media asset not found.' });
+    }
+    res.setHeader('Content-Type', found.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Content-Disposition', `inline; filename="${sanitizeStorageKey(found.filename)}"`);
+    res.send(found.buffer);
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to stream media asset' });
   }
 });
 

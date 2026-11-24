@@ -20,6 +20,8 @@ import {
   isFirebaseAuthCancellation,
   signInWithGoogleForCdnOnly,
 } from '../lib/firebase.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
+import type { StorageObjectRecord } from '../lib/runtime-config.ts';
 import {
   Check,
   CloudUpload,
@@ -161,6 +163,108 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
       isPersistent: false,
     };
   }, [cdnVaultStatus, initialParsed]);
+
+  const [hybridStatus, setHybridStatus] = React.useState<{
+    activeDriver: string;
+    availableDrivers: string[];
+    bindings?: Record<string, boolean>;
+  } | null>(null);
+  const [hybridFiles, setHybridFiles] = React.useState<StorageObjectRecord[]>([]);
+  const [hybridSelectedFile, setHybridSelectedFile] = React.useState<File | null>(null);
+  const [hybridTargetDriver, setHybridTargetDriver] = React.useState<string>('auto');
+  const [uploadingHybrid, setUploadingHybrid] = React.useState(false);
+  const [loadingHybrid, setLoadingHybrid] = React.useState(false);
+
+  const loadHybridStorage = React.useCallback(async () => {
+    setLoadingHybrid(true);
+    try {
+      const statusRes = await fetch('/api/storage/status');
+      const { data: statusData } = await safeParseJsonResponse<any>(statusRes);
+      if (statusRes.ok && statusData) {
+        setHybridStatus(statusData);
+      }
+      const idToken = await getFirebaseIdToken();
+      if (idToken) {
+        const filesRes = await fetch('/api/storage/files', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        const { data: filesData } = await safeParseJsonResponse<{ files?: StorageObjectRecord[] }>(
+          filesRes
+        );
+        if (filesRes.ok && filesData?.files) {
+          setHybridFiles(filesData.files);
+        }
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      setLoadingHybrid(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    loadHybridStorage();
+  }, [loadHybridStorage]);
+
+  const handleHybridUpload = async () => {
+    if (!hybridSelectedFile) return;
+    setUploadingHybrid(true);
+    try {
+      const idToken = await getFirebaseIdToken();
+      if (!idToken) {
+        throw new Error(
+          language === 'id' ? 'Silakan login terlebih dahulu.' : 'Sign-in required.'
+        );
+      }
+      const contentBase64 = await readFileAsBase64(hybridSelectedFile);
+      const res = await fetch('/api/storage/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          fileName: hybridSelectedFile.name,
+          mimeType: hybridSelectedFile.type || 'application/octet-stream',
+          contentBase64,
+          driver: hybridTargetDriver,
+          merchantId: selectedMerchant?.id,
+        }),
+      });
+      const { data, errorMessage } = await safeParseJsonResponse<{ file?: StorageObjectRecord }>(res);
+      if (!res.ok || !data?.file) {
+        throw new Error(errorMessage || 'Upload failed');
+      }
+      setHybridSelectedFile(null);
+      onNotifyOk(
+        language === 'id'
+          ? `Asset "${data.file.filename}" berhasil diunggah ke ${data.file.driver.toUpperCase()}.`
+          : `Asset "${data.file.filename}" uploaded to ${data.file.driver.toUpperCase()}.`
+      );
+      await loadHybridStorage();
+    } catch (err: any) {
+      onNotifyErr(err?.message || 'Upload failed');
+    } finally {
+      setUploadingHybrid(false);
+    }
+  };
+
+  const handleDeleteHybridFile = async (key: string) => {
+    try {
+      const idToken = await getFirebaseIdToken();
+      if (!idToken) throw new Error('Sign-in required.');
+      const res = await fetch(`/api/storage/files/${encodeURIComponent(key)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const { errorMessage } = await safeParseJsonResponse(res);
+      if (!res.ok) throw new Error(errorMessage || 'Delete failed');
+      onNotifyOk(language === 'id' ? `File "${key}" dihapus.` : `Deleted "${key}".`);
+      await loadHybridStorage();
+    } catch (err: any) {
+      onNotifyErr(err?.message || 'Delete failed');
+    }
+  };
 
   React.useEffect(() => {
     setBackupConfig(initialParsed.googleDriveBackup);
@@ -788,6 +892,138 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
           </div>
         </div>
       )}
+
+      {/* ==================== HYBRID OBJECT STORAGE (R2 / S3 / MINIO / LOCAL DISK) ==================== */}
+      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-hairline)] pb-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 font-display text-sm font-semibold text-[var(--text-primary)]">
+              <CloudUpload className="w-4 h-4 text-[var(--accent-primary)]" />
+              <span>
+                {isId
+                  ? 'Hybrid Object Storage (Cloudflare R2 / S3 / MinIO / Disk Lokal)'
+                  : 'Hybrid Object Storage (Cloudflare R2 / S3 / MinIO / Local Disk)'}
+              </span>
+            </div>
+            <p className="text-[var(--text-muted)]">
+              {isId
+                ? 'Unggah media portofolio atau aset sesi langsung ke Cloudflare R2 native binding, S3/MinIO, atau Disk Lokal terkurung (`data/uploads`) dan sajikan lewat Edge Cache `/api/cdn/media/:key`.'
+                : 'Upload portfolio media directly to native Cloudflare R2 binding, S3/MinIO, or confined Local Disk (`data/uploads`) and stream via `/api/cdn/media/:key` Edge Cache.'}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 font-mono-tabular">
+            <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 font-semibold uppercase">
+              ACTIVE: {hybridStatus?.activeDriver || 'detecting'}
+            </span>
+            <button
+              type="button"
+              onClick={loadHybridStorage}
+              disabled={loadingHybrid}
+              className="p-2 rounded-lg border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+              title="Refresh Storage Objects"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingHybrid ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+          <div className="md:col-span-5">
+            <label className="block text-[var(--text-muted)] mb-1">
+              {isId ? 'Pilih File Media / Dokumen (Maks 15MB)' : 'Select Media / Document (Max 15MB)'}
+            </label>
+            <input
+              type="file"
+              onChange={(e) => setHybridSelectedFile(e.target.files?.[0] || null)}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs file:mr-3 file:rounded file:border-0 file:bg-[var(--bg-subtle)] file:px-2.5 file:py-1 file:text-xs"
+            />
+          </div>
+          <div className="md:col-span-4">
+            <label className="block text-[var(--text-muted)] mb-1">
+              {isId ? 'Target Storage Driver' : 'Target Storage Driver'}
+            </label>
+            <select
+              value={hybridTargetDriver}
+              onChange={(e) => setHybridTargetDriver(e.target.value)}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
+            >
+              <option value="auto">Auto (Active Runtime Default)</option>
+              <option value="cloudflare_r2">Cloudflare R2 (Native / S3 API)</option>
+              <option value="s3_minio">S3 / MinIO</option>
+              <option value="local_disk">Local Disk (Node Self-Host)</option>
+            </select>
+          </div>
+          <div className="md:col-span-3">
+            <button
+              type="button"
+              onClick={handleHybridUpload}
+              disabled={!hybridSelectedFile || uploadingHybrid}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer disabled:opacity-50"
+            >
+              <CloudUpload className="w-3.5 h-3.5" />
+              <span>{uploadingHybrid ? 'Uploading...' : isId ? 'Unggah Asset' : 'Upload Object'}</span>
+            </button>
+          </div>
+        </div>
+
+        {hybridFiles.length > 0 && (
+          <div className="overflow-x-auto border border-[var(--border-hairline)] rounded-lg">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[var(--bg-subtle)] text-[var(--text-muted)] border-b border-[var(--border-hairline)]">
+                <tr>
+                  <th className="px-3 py-2">Object Key</th>
+                  <th className="px-3 py-2">Driver</th>
+                  <th className="px-3 py-2 text-right">Size</th>
+                  <th className="px-3 py-2 text-right">CDN URL & Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {hybridFiles.map((obj) => (
+                  <tr key={obj.key}>
+                    <td className="px-3 py-2">
+                      <div className="font-medium text-[var(--text-primary)]">{obj.filename}</div>
+                      <div className="font-mono-tabular text-[11px] text-[var(--text-muted)]">{obj.key}</div>
+                    </td>
+                    <td className="px-3 py-2 font-mono-tabular uppercase text-[11px]">{obj.driver}</td>
+                    <td className="px-3 py-2 text-right font-mono-tabular">{formatBytes(obj.size)}</td>
+                    <td className="px-3 py-2 text-right">
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleCopy(obj.key, obj.url)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                        >
+                          {copiedId === obj.key ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedId === obj.key ? 'Copied' : 'Copy CDN'}</span>
+                        </button>
+                        <a
+                          href={obj.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)]"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Open</span>
+                        </a>
+                        {mode === 'admin' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteHybridFile(obj.key)}
+                            className="p-1 text-red-600 hover:bg-red-500/10 rounded cursor-pointer"
+                            title="Delete object"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
 
       {!workspaceReady && renderGoogleSignInPrompt()}
 

@@ -36,6 +36,8 @@ import {
   extractPublicVaultStatus,
   sanitizeStorageConfigJsonForClient,
 } from '../lib/encrypted-vault.ts';
+import { normalizeDbDriverSelection } from '../lib/runtime-config.ts';
+import { readLensaConfigFile } from '../server/storage-driver.ts';
 import type {
   AiFeatureConfig,
   AppEnvironmentMode,
@@ -322,6 +324,15 @@ async function withPgOrFallback<T>(
   options: { allowUnlockedProductionReadFallback?: boolean } = {}
 ): Promise<T> {
   const policy = resolveEnvironmentPolicy(getEffectiveAppEnvMode(), lastDbDriverActive);
+  const cfgFile = readLensaConfigFile();
+  const requestedDbDriver = normalizeDbDriverSelection(
+    process.env.DB_DRIVER || cfgFile.database?.driver || 'auto'
+  );
+
+  if (requestedDbDriver === 'json_fallback' && policy.allowDbFallback) {
+    lastDbDriverActive = 'json_fallback';
+    return fallbackFn(loadFallbackStore(policy.autoSeedDemoData));
+  }
 
   if (Date.now() < pgUnavailableUntil && policy.allowDbFallback) {
     lastDbDriverActive = 'json_fallback';

@@ -1,4 +1,5 @@
 import QRCode from 'qrcode';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { INITIAL_SEED } from '../db/seed-data.ts';
 import { generateDynamicQrisPayload } from '../lib/qris.ts';
 import {
@@ -6,114 +7,87 @@ import {
   signDemoSessionToken,
   verifyDemoSessionToken,
 } from '../lib/demo-session.ts';
+import {
+  type ActiveStorageEngine,
+  assertValidHttpUrl,
+  type DbDriverType,
+  normalizeDbDriverSelection,
+  normalizeStorageDriverSelection,
+  sanitizeStorageKey,
+  type StorageDriverType,
+  type StorageObjectRecord,
+  type SystemCapabilities,
+} from '../lib/runtime-config.ts';
+import {
+  createInitialSeedEdgeStore,
+  type D1Database,
+  d1DeleteStorageObject,
+  d1GetKvMeta,
+  d1ListStorageObjects,
+  d1SetKvMeta,
+  d1UpsertStorageObject,
+  type EdgeStoreState,
+  type EdgeUserRecord,
+  hydrateEdgeStoreFromD1,
+  persistEdgeStoreToD1,
+  type R2Bucket,
+} from './d1-store.ts';
+import {
+  decryptJsonEdge,
+  encryptJsonEdge,
+  signAwsSigV4Headers,
+  verifyFirebaseIdTokenEdge,
+} from './edge-crypto.ts';
 import type {
   AiFeatureConfig,
   AppEnvironmentMode,
+  CdnVaultPublicStatus,
   BillingServiceMode,
   EnvironmentPolicy,
-  Merchant,
   MerchantBillingConfig,
   MerchantBillingInvoice,
   MerchantBillingModel,
   MerchantSubscriptionConfig,
-  PaymentVerificationLog,
   PublicApiKeyRecord,
   UserProfile,
 } from '../types/platform.ts';
 
 /**
- * Cloudflare Workers Edge Adapter for LensaStudio
- * - When `env.ORIGIN_URL` is configured: proxies `/api/*`, `/sitemap.xml`, and `/robots.txt` to origin Node/Cloud Run server.
- * - When `env.ORIGIN_URL` is NOT set: runs a full-featured Edge Demo API backed by Worker isolate memory + INITIAL_SEED
- *   across both Storefront and Dashboard admin routes, while locking Environment Mode switching cleanly until `ORIGIN_URL` is set.
+ * Cloudflare Workers Hybrid Edge Runtime for LensaStudio
+ * - If `env.ORIGIN_URL` is configured: transparent HTTPS proxy to Node/Container origin.
+ * - If `env.DB` (D1) is bound: full persistent SQLite database at Cloudflare Edge + optional `env.R2_BUCKET` / S3 SigV4 storage + Cron Triggers.
+ * - If neither `ORIGIN_URL` nor `DB` is set: runs Edge isolate memory demo fallback with Environment Mode switching safely locked.
  */
 export interface Env {
   ORIGIN_URL?: string;
   GEMINI_API_KEY?: string;
   APP_ENV?: string;
+  LOCK_APP_ENV?: string;
+  DB_DRIVER?: string;
+  STORAGE_DRIVER?: string;
+  FIREBASE_PROJECT_ID?: string;
+  DEMO_SESSION_SECRET?: string;
+  DRIVE_VAULT_SECRET?: string;
+  S3_ENDPOINT?: string;
+  S3_BUCKET?: string;
+  S3_REGION?: string;
+  S3_ACCESS_KEY_ID?: string;
+  S3_SECRET_ACCESS_KEY?: string;
+  CDN_BASE_URL?: string;
+  DB?: D1Database;
+  R2_BUCKET?: R2Bucket;
   ASSETS?: { fetch: (request: Request) => Promise<Response> };
 }
 
-interface EdgeUserRecord extends UserProfile {
-  twoFactorSecret?: string;
-}
-
-interface EdgeStoreState {
-  merchants: typeof INITIAL_SEED.merchants;
-  packages: typeof INITIAL_SEED.packages;
-  portfolioItems: typeof INITIAL_SEED.portfolioItems;
-  bookings: typeof INITIAL_SEED.bookings;
-  payments: typeof INITIAL_SEED.payments;
-  reviews: typeof INITIAL_SEED.reviews;
-  notificationsLog: typeof INITIAL_SEED.notificationsLog;
-  platformSettings: typeof INITIAL_SEED.platformSettings;
-  auditLogs: typeof INITIAL_SEED.auditLogs;
-  tenantDomains: typeof INITIAL_SEED.tenantDomains;
-  domainErrorLogs: typeof INITIAL_SEED.domainErrorLogs;
-  blogPosts: Array<
-    Omit<(typeof INITIAL_SEED.blogPosts)[number], 'merchantId'> & { merchantId: number | null }
-  >;
-  blogComments: Array<
-    Omit<(typeof INITIAL_SEED.blogComments)[number], 'parentId'> & { parentId: number | null }
-  >;
-  blogReactions: typeof INITIAL_SEED.blogReactions;
-  blogRatings: typeof INITIAL_SEED.blogRatings;
-  supportTickets: Array<
-    Omit<(typeof INITIAL_SEED.supportTickets)[number], 'merchantId'> & {
-      merchantId: number | null;
-    }
-  >;
-  ticketMessages: typeof INITIAL_SEED.ticketMessages;
-  kycSubmissions: Array<
-    Omit<(typeof INITIAL_SEED.kycSubmissions)[number], 'merchantId'> & {
-      merchantId: number | null;
-    }
-  >;
-  users: EdgeUserRecord[];
-  apiKeys: PublicApiKeyRecord[];
-  paymentLogs: PaymentVerificationLog[];
-}
-
 let edgeStore: EdgeStoreState | null = null;
+const memoryStorageObjects = new Map<
+  string,
+  { meta: StorageObjectRecord; bytes: Uint8Array }
+>();
 
-function getEdgeStore(): EdgeStoreState {
+function getMemoryEdgeStore(): EdgeStoreState {
   if (!edgeStore) {
-    edgeStore = {
-      merchants: structuredClone(INITIAL_SEED.merchants),
-      packages: structuredClone(INITIAL_SEED.packages),
-      portfolioItems: structuredClone(INITIAL_SEED.portfolioItems),
-      bookings: structuredClone(INITIAL_SEED.bookings),
-      payments: structuredClone(INITIAL_SEED.payments),
-      reviews: structuredClone(INITIAL_SEED.reviews),
-      notificationsLog: structuredClone(INITIAL_SEED.notificationsLog),
-      platformSettings: structuredClone(INITIAL_SEED.platformSettings),
-      auditLogs: structuredClone(INITIAL_SEED.auditLogs),
-      tenantDomains: structuredClone(INITIAL_SEED.tenantDomains),
-      domainErrorLogs: structuredClone(INITIAL_SEED.domainErrorLogs),
-      blogPosts: structuredClone(INITIAL_SEED.blogPosts),
-      blogComments: structuredClone(INITIAL_SEED.blogComments),
-      blogReactions: structuredClone(INITIAL_SEED.blogReactions),
-      blogRatings: structuredClone(INITIAL_SEED.blogRatings),
-      supportTickets: structuredClone(INITIAL_SEED.supportTickets),
-      ticketMessages: structuredClone(INITIAL_SEED.ticketMessages),
-      kycSubmissions: structuredClone(INITIAL_SEED.kycSubmissions),
-      users: structuredClone(INITIAL_SEED.demoCrewUsers).map((u) => ({
-        id: u.id,
-        uid: u.uid,
-        email: u.email,
-        fullName: u.fullName,
-        avatarUrl: u.avatarUrl,
-        role: u.role as UserProfile['role'],
-        staffDepartment: (u.staffDepartment || '') as UserProfile['staffDepartment'],
-        assignedMerchantId: u.assignedMerchantId ?? null,
-        kycStatus: (u.kycStatus || 'verified') as UserProfile['kycStatus'],
-        twoFactorEnabled: Boolean(u.twoFactorEnabled),
-        preferredLang: (u.preferredLang || 'id') as UserProfile['preferredLang'],
-        preferredCurrency: (u.preferredCurrency || 'IDR') as UserProfile['preferredCurrency'],
-      })),
-      apiKeys: [],
-      paymentLogs: [],
-    };
+    edgeStore = createInitialSeedEdgeStore();
   }
   return edgeStore;
 }
@@ -148,17 +122,245 @@ async function generateEdgeQrDataUrl(payload: string): Promise<string> {
   }
 }
 
-function parseBearerUser(request: Request, store: EdgeStoreState): EdgeUserRecord | null {
+function normalizeEdgeMode(raw?: string | null): AppEnvironmentMode {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'prod' || val === 'production') return 'production';
+  if (val === 'stage' || val === 'staging' || val === 'stagging') return 'staging';
+  if (val === 'dev' || val === 'development') return 'development';
+  return 'demo';
+}
+
+function hasEdgeS3Credentials(env: Env, store: EdgeStoreState): boolean {
+  let parsedStorage: Record<string, any> = {};
+  try {
+    parsedStorage = store.platformSettings.storageConfigJson
+      ? JSON.parse(store.platformSettings.storageConfigJson)
+      : {};
+  } catch {
+    parsedStorage = {};
+  }
+  const endpoint = (env.S3_ENDPOINT || parsedStorage.s3Endpoint || '').trim();
+  const bucket = (env.S3_BUCKET || parsedStorage.s3Bucket || '').trim();
+  return Boolean(
+    endpoint && bucket && (env.S3_ACCESS_KEY_ID || '').trim() && (env.S3_SECRET_ACCESS_KEY || '').trim()
+  );
+}
+
+function extractEdgeVaultPublicStatus(store: EdgeStoreState): CdnVaultPublicStatus {
+  try {
+    const parsed = store.platformSettings.storageConfigJson
+      ? JSON.parse(store.platformSettings.storageConfigJson)
+      : {};
+    const meta = parsed?.googleDriveCdn?.cdnAuthMeta as CdnVaultPublicStatus | undefined;
+    if (meta && meta.linked) return meta;
+  } catch {
+    // ignore
+  }
+  return {
+    linked: false,
+    authMode: 'none',
+    linkedCdnEmail: '',
+    linkedAt: '',
+    isPersistent: false,
+  };
+}
+
+function resolveEdgeStorageConfig(
+  env: Env,
+  store: EdgeStoreState
+): {
+  configured: StorageDriverType;
+  active: ActiveStorageEngine;
+  source: 'admin_ui' | 'env' | 'default';
+} {
+  let parsedStorage: Record<string, any> = {};
+  try {
+    parsedStorage = store.platformSettings.storageConfigJson
+      ? JSON.parse(store.platformSettings.storageConfigJson)
+      : {};
+  } catch {
+    parsedStorage = {};
+  }
+
+  const adminExplicit = parsedStorage.explicitStorageDriver
+    ? normalizeStorageDriverSelection(parsedStorage.explicitStorageDriver)
+    : 'auto';
+  const envDriver = env.STORAGE_DRIVER
+    ? normalizeStorageDriverSelection(env.STORAGE_DRIVER)
+    : 'auto';
+  const adminPrimary = parsedStorage.primaryDriver
+    ? normalizeStorageDriverSelection(parsedStorage.primaryDriver)
+    : 'auto';
+
+  let configured: StorageDriverType = 'auto';
+  let source: 'admin_ui' | 'env' | 'default' = 'default';
+  if (adminExplicit !== 'auto') {
+    configured = adminExplicit;
+    source = 'admin_ui';
+  } else if (envDriver !== 'auto') {
+    configured = envDriver;
+    source = 'env';
+  } else if (adminPrimary !== 'auto') {
+    configured = adminPrimary;
+    source = 'admin_ui';
+  }
+
+  const s3Ready = hasEdgeS3Credentials(env, store);
+  const s3Endpoint = String(env.S3_ENDPOINT || parsedStorage.s3Endpoint || '');
+  const driveLinked = extractEdgeVaultPublicStatus(store).linked;
+
+  if (configured === 'cloudflare_r2' && (env.R2_BUCKET || s3Ready)) {
+    return { configured, active: 'cloudflare_r2', source };
+  }
+  if (configured === 's3_minio' && s3Ready) {
+    return { configured, active: 's3_minio', source };
+  }
+  if (configured === 'google_drive' && driveLinked) {
+    return { configured, active: 'google_drive', source };
+  }
+
+  if (env.R2_BUCKET) return { configured, active: 'cloudflare_r2', source };
+  if (s3Ready) {
+    return {
+      configured,
+      active: s3Endpoint.includes('r2.cloudflarestorage.com') ? 'cloudflare_r2' : 's3_minio',
+      source,
+    };
+  }
+  if (driveLinked) return { configured, active: 'google_drive', source };
+  return { configured, active: env.R2_BUCKET ? 'cloudflare_r2' : 'google_drive', source };
+}
+
+function getEdgeEnvironmentPolicy(env: Env, store?: EdgeStoreState): EnvironmentPolicy {
+  const requestedDbDriver = normalizeDbDriverSelection(env.DB_DRIVER || 'auto');
+  const hasD1 = Boolean(env.DB) && requestedDbDriver !== 'edge_memory';
+  const storageMeta = store ? resolveEdgeStorageConfig(env, store) : { active: 'cloudflare_r2' as const, source: 'default' as const };
+
+  if (!hasD1) {
+    const modeRaw = String(env.APP_ENV || 'demo').toLowerCase();
+    const mode: AppEnvironmentMode = modeRaw === 'development' ? 'development' : 'demo';
+    return {
+      mode,
+      bootEnv: mode,
+      envLocked: true,
+      serverlessEdgeFallback: true,
+      paymentGatewayMode: 'sandbox',
+      allowPaymentSimulation: true,
+      allowDbFallback: true,
+      requireStrictSql: false,
+      autoSeedDemoData: true,
+      enforceStrictAdminRbac: false,
+      exposeVerboseErrors: true,
+      dbDriverActive: 'edge_memory',
+      storageDriverActive: storageMeta.active,
+      configSource: storageMeta.source,
+    };
+  }
+
+  const bootEnv = normalizeEdgeMode(env.APP_ENV || 'demo');
+  const envLocked = String(env.LOCK_APP_ENV || '').toLowerCase() === 'true';
+  let persistedMode = '';
+  try {
+    const dbCfg = store?.platformSettings.dbEndpointsJson
+      ? JSON.parse(store.platformSettings.dbEndpointsJson)
+      : {};
+    if (dbCfg?.appEnvMode) persistedMode = String(dbCfg.appEnvMode);
+  } catch {
+    persistedMode = '';
+  }
+
+  const mode = envLocked ? bootEnv : persistedMode ? normalizeEdgeMode(persistedMode) : bootEnv;
+  const strict = mode === 'staging' || mode === 'production';
+
+  return {
+    mode,
+    bootEnv,
+    envLocked,
+    serverlessEdgeFallback: false,
+    paymentGatewayMode: mode === 'production' ? 'live' : 'sandbox',
+    allowPaymentSimulation: mode === 'demo' || mode === 'development',
+    allowDbFallback: mode !== 'production',
+    requireStrictSql: mode === 'production',
+    autoSeedDemoData: mode !== 'production',
+    enforceStrictAdminRbac: strict,
+    exposeVerboseErrors: !strict,
+    dbDriverActive: 'cloudflare_d1',
+    storageDriverActive: storageMeta.active,
+    configSource: env.DB_DRIVER || env.STORAGE_DRIVER ? 'env' : storageMeta.source,
+  };
+}
+
+function buildEdgeSystemCapabilities(
+  env: Env,
+  store: EdgeStoreState,
+  policy: EnvironmentPolicy,
+  lastCronSweepAt?: string | null
+): SystemCapabilities {
+  const storageMeta = resolveEdgeStorageConfig(env, store);
+  const requestedDb: DbDriverType = normalizeDbDriverSelection(env.DB_DRIVER || 'auto');
+  const hasD1 = Boolean(env.DB) && requestedDb !== 'edge_memory';
+  const hasR2 = Boolean(env.R2_BUCKET);
+  const hasS3 = hasEdgeS3Credentials(env, store);
+  const hasDrive = extractEdgeVaultPublicStatus(store).linked;
+
+  return {
+    runtime: 'cloudflare_worker',
+    deploymentPosture: hasD1 ? 'cloudflare_d1_r2' : 'cloudflare_edge_demo',
+    configSource: policy.configSource || 'default',
+    configuredDbDriver: requestedDb,
+    activeDbEngine: policy.dbDriverActive,
+    dbPersistent: hasD1,
+    canSwitchEnvironmentMode: hasD1 && !policy.envLocked,
+    configuredStorageDriver: storageMeta.configured,
+    activeStorageEngine: storageMeta.active,
+    availableDbDrivers: hasD1 ? ['cloudflare_d1', 'edge_memory'] : ['edge_memory'],
+    availableStorageDrivers: [
+      ...(hasR2 || (hasS3 && String(env.S3_ENDPOINT || '').includes('r2.cloudflarestorage.com'))
+        ? (['cloudflare_r2'] as const)
+        : []),
+      ...(hasS3 ? (['s3_minio'] as const) : []),
+      ...(hasDrive ? (['google_drive'] as const) : []),
+    ],
+    bindings: {
+      hasOriginUrl: Boolean(env.ORIGIN_URL),
+      hasPostgres: false,
+      hasD1,
+      hasR2,
+      hasS3Credentials: hasS3,
+      hasGoogleDriveVault: hasDrive,
+      hasLocalDisk: false,
+      hasGeminiKey: Boolean(env.GEMINI_API_KEY),
+      hasCronTriggers: true,
+    },
+    cronStatus: {
+      supported: true,
+      lastSweepAt: lastCronSweepAt || null,
+    },
+  };
+}
+
+async function resolveEdgeActor(
+  request: Request,
+  store: EdgeStoreState,
+  env: Env,
+  policy: EnvironmentPolicy
+): Promise<{ user: EdgeUserRecord | null; created: boolean; demoBlocked?: boolean }> {
   const authHeader = request.headers.get('authorization') || '';
-  if (!authHeader.startsWith('Bearer ')) return null;
+  if (!authHeader.startsWith('Bearer ')) return { user: null, created: false };
   const token = authHeader.slice(7).trim();
-  if (!token) return null;
+  if (!token) return { user: null, created: false };
 
   if (token.startsWith('demo_v1.')) {
-    const payload = verifyDemoSessionToken(token);
-    if (!payload) return null;
+    if (policy.enforceStrictAdminRbac) {
+      return { user: null, created: false, demoBlocked: true };
+    }
+    const payload = await verifyDemoSessionToken(
+      token,
+      env.DEMO_SESSION_SECRET || env.DRIVE_VAULT_SECRET
+    );
+    if (!payload) return { user: null, created: false };
     const existing = store.users.find((u) => u.uid === payload.uid);
-    if (existing) return existing;
+    if (existing) return { user: existing, created: false };
     const created: EdgeUserRecord = {
       id: store.users.length + 200,
       uid: payload.uid,
@@ -174,66 +376,39 @@ function parseBearerUser(request: Request, store: EdgeStoreState): EdgeUserRecor
       preferredCurrency: 'IDR',
     };
     store.users.push(created);
-    return created;
+    return { user: created, created: true };
   }
 
-  const parts = token.split('.');
-  if (parts.length === 3) {
-    try {
-      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-      const padded = b64.padEnd(b64.length + ((4 - (b64.length % 4)) % 4), '=');
-      const decoded = JSON.parse(atob(padded)) as {
-        user_id?: string;
-        sub?: string;
-        email?: string;
-        name?: string;
-        picture?: string;
-      };
-      const uid = decoded.user_id || decoded.sub;
-      if (!uid) return null;
-      let existing = store.users.find((u) => u.uid === uid);
-      if (!existing) {
-        existing = {
-          id: store.users.length + 200,
-          uid,
-          email: decoded.email || `${uid}@users.lensastudio.id`,
-          fullName: decoded.name || decoded.email?.split('@')[0] || 'Google User',
-          avatarUrl: decoded.picture || '',
-          role: 'customer',
-          staffDepartment: '',
-          assignedMerchantId: null,
-          kycStatus: 'unverified',
-          twoFactorEnabled: false,
-          preferredLang: 'id',
-          preferredCurrency: 'IDR',
-        };
-        store.users.push(existing);
-      }
-      return existing;
-    } catch {
-      return null;
-    }
+  const expectedProjectId = String(env.FIREBASE_PROJECT_ID || firebaseConfig.projectId || '').trim();
+  const verifiedClaims = expectedProjectId
+    ? await verifyFirebaseIdTokenEdge(token, expectedProjectId)
+    : null;
+  if (!verifiedClaims) {
+    return { user: null, created: false };
   }
-  return null;
-}
 
-function getEdgeEnvironmentPolicy(env: Env): EnvironmentPolicy {
-  const modeRaw = String(env.APP_ENV || 'demo').toLowerCase();
-  const mode: AppEnvironmentMode = modeRaw === 'development' ? 'development' : 'demo';
-  return {
-    mode,
-    bootEnv: mode,
-    envLocked: true,
-    serverlessEdgeFallback: true,
-    paymentGatewayMode: 'sandbox',
-    allowPaymentSimulation: true,
-    allowDbFallback: true,
-    requireStrictSql: false,
-    autoSeedDemoData: true,
-    enforceStrictAdminRbac: false,
-    exposeVerboseErrors: true,
-    dbDriverActive: 'json_fallback',
-  };
+  let existing = store.users.find((u) => u.uid === verifiedClaims.uid);
+  let created = false;
+  if (!existing) {
+    const isSuperOwner = verifiedClaims.email.toLowerCase().includes('nabhanraflipratama');
+    existing = {
+      id: store.users.length ? Math.max(...store.users.map((u) => u.id)) + 1 : 200,
+      uid: verifiedClaims.uid,
+      email: verifiedClaims.email,
+      fullName: verifiedClaims.name || verifiedClaims.email.split('@')[0] || 'Google User',
+      avatarUrl: verifiedClaims.picture || '',
+      role: isSuperOwner ? 'super_admin' : 'customer',
+      staffDepartment: '',
+      assignedMerchantId: null,
+      kycStatus: 'unverified',
+      twoFactorEnabled: false,
+      preferredLang: 'id',
+      preferredCurrency: 'IDR',
+    };
+    store.users.push(existing);
+    created = true;
+  }
+  return { user: existing, created };
 }
 
 function parseAiConfig(aiConfigJson?: string): AiFeatureConfig {
@@ -393,9 +568,11 @@ function buildEdgeBootstrap(
   store: EdgeStoreState,
   env: Env,
   requestedHost: string,
-  previewDomainQuery: string
+  previewDomainQuery: string,
+  lastCronSweepAt?: string | null
 ) {
-  const policy = getEdgeEnvironmentPolicy(env);
+  const policy = getEdgeEnvironmentPolicy(env, store);
+  const systemCapabilities = buildEdgeSystemCapabilities(env, store, policy, lastCronSweepAt);
   const queryDomain = previewDomainQuery.trim().toLowerCase();
   const hostDomain = requestedHost.split(':')[0].trim().toLowerCase();
 
@@ -416,8 +593,10 @@ function buildEdgeBootstrap(
     messages: store.ticketMessages.filter((m) => m.ticketId === t.id),
   }));
 
+  const cdnVaultStatus = extractEdgeVaultPublicStatus(store);
+
   return {
-    merchants: store.merchants,
+    merchants: policy.autoSeedDemoData ? store.merchants : store.merchants.filter((m) => !m.slug.startsWith('atelier-') && !m.slug.startsWith('monoform-') && !m.slug.startsWith('cahaya-')),
     packages: store.packages,
     portfolioItems: store.portfolioItems,
     bookings: store.bookings,
@@ -449,14 +628,9 @@ function buildEdgeBootstrap(
       studioName: matchedMerchant?.studioName,
     },
     environmentPolicy: policy,
+    systemCapabilities,
     aiEffectiveConfig: parseAiConfig(store.platformSettings.aiConfigJson),
-    cdnVaultStatus: {
-      linked: false,
-      authMode: 'none' as const,
-      linkedCdnEmail: '',
-      linkedAt: '',
-      isPersistent: false,
-    },
+    cdnVaultStatus,
     templateAutoHideSummary: {
       mode: (store.platformSettings.templateVisibilityMode || 'auto') as 'auto',
       hiddenCollections: [],
@@ -466,7 +640,7 @@ function buildEdgeBootstrap(
         bookings: store.bookings.length,
       },
     },
-    demoAuthAvailable: true,
+    demoAuthAvailable: !policy.enforceStrictAdminRbac,
   };
 }
 
@@ -526,62 +700,135 @@ async function queryDohJson(name: string, type: 'CNAME' | 'TXT' | 'A'): Promise<
   }
 }
 
-async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Response> {
-  const store = getEdgeStore();
+async function routeEdgeApi(
+  request: Request,
+  env: Env,
+  url: URL,
+  store: EdgeStoreState,
+  actor: EdgeUserRecord | null,
+  policy: EnvironmentPolicy,
+  lastCronSweepAt: string | null
+): Promise<Response> {
   const path = url.pathname;
   const method = request.method.toUpperCase();
-  const actor = parseBearerUser(request, store);
 
-  // 1. Health & Environment
+  const assertEdgeAdmin = (): Response | null => {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    if (
+      policy.enforceStrictAdminRbac &&
+      actor.role !== 'super_admin' &&
+      actor.role !== 'admin'
+    ) {
+      return jsonResponse(
+        {
+          error: `Strict RBAC enforced in ${policy.mode} mode: Super Admin or Business Admin role is required.`,
+        },
+        403
+      );
+    }
+    return null;
+  };
+
+  // 1. Health, System Capabilities & Environment
   if (method === 'GET' && path === '/api/health') {
-    const policy = getEdgeEnvironmentPolicy(env);
     return jsonResponse({
       status: 'ok',
       timestamp: new Date().toISOString(),
       environment: policy.mode,
       bootEnv: policy.bootEnv,
       envLocked: policy.envLocked,
-      serverlessEdgeFallback: true,
+      serverlessEdgeFallback: policy.serverlessEdgeFallback,
       paymentGatewayMode: policy.paymentGatewayMode,
       allowPaymentSimulation: policy.allowPaymentSimulation,
-      requireStrictSql: false,
-      dbDriverActive: 'json_fallback',
+      requireStrictSql: policy.requireStrictSql,
+      dbDriverActive: policy.dbDriverActive,
+      storageDriverActive: policy.storageDriverActive,
       runtime: 'cloudflare-workers-edge',
     });
   }
 
+  if (method === 'GET' && path === '/api/system/capabilities') {
+    return jsonResponse(buildEdgeSystemCapabilities(env, store, policy, lastCronSweepAt));
+  }
+
   if (method === 'GET' && path === '/api/environment') {
-    return jsonResponse({ policy: getEdgeEnvironmentPolicy(env) });
+    return jsonResponse({ policy });
   }
 
   if (method === 'PATCH' && path === '/api/environment') {
-    return jsonResponse(
-      {
-        error:
-          'Environment Mode switching is locked on Serverless Edge Demo without ORIGIN_URL. Deploy the Node + PostgreSQL server and set ORIGIN_URL in Cloudflare Worker Variables/Secrets to switch into Staging or Production.',
-      },
-      403
-    );
+    if (!env.DB || policy.serverlessEdgeFallback) {
+      return jsonResponse(
+        {
+          error:
+            'Environment Mode switching is locked on Serverless Edge Demo without Cloudflare D1 or ORIGIN_URL. Bind a Cloudflare D1 database (`DB`) or set `ORIGIN_URL` to enable Demo/Staging/Production switching.',
+        },
+        403
+      );
+    }
+    if (policy.envLocked) {
+      return jsonResponse(
+        { error: 'Runtime environment switching is locked by LOCK_APP_ENV=true.' },
+        403
+      );
+    }
+    const adminErr = assertEdgeAdmin();
+    if (adminErr) return adminErr;
+
+    const body = await readJsonBody<{ mode?: string }>(request);
+    const nextModeRaw = String(body.mode || '').trim().toLowerCase();
+    if (!['demo', 'development', 'staging', 'production'].includes(nextModeRaw)) {
+      return jsonResponse(
+        { error: 'Invalid environment mode. Expected: demo, development, staging, production.' },
+        400
+      );
+    }
+    const nextMode = normalizeEdgeMode(nextModeRaw);
+    let parsedDb: Record<string, any> = {};
+    try {
+      parsedDb = store.platformSettings.dbEndpointsJson
+        ? JSON.parse(store.platformSettings.dbEndpointsJson)
+        : {};
+    } catch {
+      parsedDb = {};
+    }
+    store.platformSettings.dbEndpointsJson = JSON.stringify({
+      ...parsedDb,
+      appEnvMode: nextMode,
+    });
+    store.platformSettings.updatedBy = actor?.email || actor?.uid || 'edge-admin';
+    appendEdgeAudit(store, actor, 'APP_ENV_MODE_CHANGED', 'environment', nextMode, {
+      mode: nextMode,
+      dbDriverActive: 'cloudflare_d1',
+    });
+    return jsonResponse({ policy: getEdgeEnvironmentPolicy(env, store) });
   }
 
   if (method === 'GET' && path === '/api/bootstrap') {
     const requestedHost =
       request.headers.get('x-forwarded-host') || request.headers.get('host') || url.host;
     const previewDomain = url.searchParams.get('tenant_domain') || '';
-    return jsonResponse(buildEdgeBootstrap(store, env, requestedHost, previewDomain));
+    return jsonResponse(
+      buildEdgeBootstrap(store, env, requestedHost, previewDomain, lastCronSweepAt)
+    );
   }
 
   // 2. Auth, Demo Simulator & Users / RBAC
   if (method === 'GET' && path === '/api/auth/demo-presets') {
-    const policy = getEdgeEnvironmentPolicy(env);
+    const available = !policy.enforceStrictAdminRbac;
     return jsonResponse({
-      available: true,
+      available,
       mode: policy.mode,
-      presets: DEMO_ACCOUNT_PRESETS,
+      presets: available ? DEMO_ACCOUNT_PRESETS : [],
     });
   }
 
   if (method === 'POST' && path === '/api/auth/demo-login') {
+    if (policy.enforceStrictAdminRbac) {
+      return jsonResponse(
+        { error: `Demo simulator is disabled in ${policy.mode} mode.` },
+        403
+      );
+    }
     const body = await readJsonBody<{ presetKey?: string }>(request);
     const preset = DEMO_ACCOUNT_PRESETS.find((p) => p.key === String(body.presetKey || '').trim());
     if (!preset) {
@@ -606,7 +853,10 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
       };
       store.users.push(user);
     }
-    const token = signDemoSessionToken(preset);
+    const token = await signDemoSessionToken(
+      preset,
+      env.DEMO_SESSION_SECRET || env.DRIVE_VAULT_SECRET
+    );
     appendEdgeAudit(store, user, 'DEMO_DUMMY_ACCOUNT_LOGIN', 'auth_simulator', preset.key);
     return jsonResponse({ token, user, preset });
   }
@@ -1670,22 +1920,61 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
   }
 
   if (method === 'GET' && path === '/api/drive/cdn-auth') {
-    return jsonResponse({
-      status: { linked: false, authMode: 'none', linkedCdnEmail: '', linkedAt: '', isPersistent: false },
-    });
+    return jsonResponse({ status: extractEdgeVaultPublicStatus(store) });
   }
 
   if (method === 'POST' && path === '/api/drive/cdn-auth') {
-    return jsonResponse(
-      {
-        error:
-          'Persistent Google Drive CDN AES-256-GCM Vault requires Node + PostgreSQL ORIGIN_URL. Edge Demo operates in stateless preview mode.',
-      },
-      403
-    );
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    if (!env.DB) {
+      return jsonResponse(
+        {
+          error:
+            'Persistent Google Drive CDN Vault requires Cloudflare D1 (`DB`) or Node `ORIGIN_URL`. Bind D1 in wrangler.toml to persist encrypted vaults on Edge.',
+        },
+        403
+      );
+    }
+    const body = await readJsonBody<Record<string, any>>(request);
+    const authMode = String(body.authMode || 'isolated_oauth_token') as any;
+    const secret = env.DRIVE_VAULT_SECRET || 'lensastudio-edge-vault-default';
+    const meta: CdnVaultPublicStatus = {
+      linked: true,
+      authMode,
+      linkedCdnEmail: String(body.linkedCdnEmail || actor.email || 'cdn-edge@lensastudio.id'),
+      linkedAt: new Date().toISOString(),
+      isPersistent: authMode === 'service_account' || authMode === 'oauth_refresh_token',
+      projectOrClientLabel: 'Cloudflare D1 Edge Vault',
+    };
+    const encryptedEnvelope = await encryptJsonEdge({ ...body, ...meta }, secret);
+    let storage: any = {};
+    try {
+      storage = JSON.parse(store.platformSettings.storageConfigJson || '{}');
+    } catch {
+      storage = {};
+    }
+    storage.googleDriveCdn = {
+      ...(storage.googleDriveCdn || {}),
+      enabled: true,
+      encryptedCdnVault: encryptedEnvelope,
+      cdnAuthMeta: meta,
+    };
+    store.platformSettings.storageConfigJson = JSON.stringify(storage);
+    appendEdgeAudit(store, actor, 'DRIVE_CDN_VAULT_LINKED_EDGE', 'drive_vault', meta.linkedCdnEmail);
+    return jsonResponse({ status: meta });
   }
 
   if (method === 'DELETE' && path === '/api/drive/cdn-auth') {
+    let storage: any = {};
+    try {
+      storage = JSON.parse(store.platformSettings.storageConfigJson || '{}');
+    } catch {
+      storage = {};
+    }
+    if (storage.googleDriveCdn) {
+      delete storage.googleDriveCdn.encryptedCdnVault;
+      delete storage.googleDriveCdn.cdnAuthMeta;
+    }
+    store.platformSettings.storageConfigJson = JSON.stringify(storage);
     return jsonResponse({
       status: { linked: false, authMode: 'none', linkedCdnEmail: '', linkedAt: '', isPersistent: false },
     });
@@ -1699,10 +1988,273 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
     return jsonResponse(
       {
         error:
-          'Live Google Drive file uploads require Node + ORIGIN_URL backend. Add ORIGIN_URL in Cloudflare Worker Secrets for persistent CDN uploads.',
+          'Google Drive OAuth upload requires Node + ORIGIN_URL or use the native Cloudflare R2 / S3 upload tab in Hybrid Object Storage.',
       },
       403
     );
+  }
+
+  // 10B. Hybrid Edge Object Storage (Cloudflare R2 + S3 SigV4 + Edge Cache CDN)
+  if (method === 'GET' && path === '/api/storage/status') {
+    const caps = buildEdgeSystemCapabilities(env, store, policy, lastCronSweepAt);
+    return jsonResponse({
+      activeDriver: caps.activeStorageEngine,
+      configuredDriver: caps.configuredStorageDriver,
+      availableDrivers: caps.availableStorageDrivers,
+      bindings: caps.bindings,
+    });
+  }
+
+  if (method === 'GET' && path === '/api/storage/files') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const caps = buildEdgeSystemCapabilities(env, store, policy, lastCronSweepAt);
+    const files: StorageObjectRecord[] = env.DB
+      ? await d1ListStorageObjects(env.DB)
+      : Array.from(memoryStorageObjects.values()).map((v) => v.meta);
+
+    if (files.length === 0 && env.R2_BUCKET) {
+      const listed = await env.R2_BUCKET.list({ limit: 100 });
+      for (const obj of listed.objects) {
+        files.push({
+          key: obj.key,
+          driver: 'cloudflare_r2',
+          filename: obj.key,
+          contentType: obj.httpMetadata?.contentType || 'application/octet-stream',
+          size: obj.size,
+          url: `/api/cdn/media/${encodeURIComponent(obj.key)}`,
+          visibility: 'public',
+          createdAt: obj.uploaded ? obj.uploaded.toISOString() : new Date().toISOString(),
+        });
+      }
+    }
+    return jsonResponse({ activeDriver: caps.activeStorageEngine, files });
+  }
+
+  if (method === 'POST' && path === '/api/storage/upload') {
+    if (!actor) return jsonResponse({ error: 'Authentication required' }, 401);
+    const body = await readJsonBody<{
+      fileName?: string;
+      filename?: string;
+      mimeType?: string;
+      contentType?: string;
+      contentBase64?: string;
+      driver?: string;
+      merchantId?: number;
+      bookingId?: number;
+    }>(request);
+
+    const rawName = String(body.fileName || body.filename || '').trim();
+    const contentBase64 = String(body.contentBase64 || '').trim();
+    if (!rawName || !contentBase64) {
+      return jsonResponse({ error: 'fileName and contentBase64 are required.' }, 400);
+    }
+
+    const cleanB64 = contentBase64.includes(',')
+      ? contentBase64.split(',').pop() || ''
+      : contentBase64;
+    const binStr = atob(cleanB64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    if (bytes.byteLength > 15 * 1024 * 1024) {
+      return jsonResponse({ error: 'File size exceeds 15 MB upload limit.' }, 400);
+    }
+
+    const cleanFile = sanitizeStorageKey(rawName);
+    const key = `${Date.now()}-${cleanFile}`;
+    const contentType = String(body.mimeType || body.contentType || 'application/octet-stream');
+    const storageMeta = resolveEdgeStorageConfig(env, store);
+    const createdAt = new Date().toISOString();
+
+    let driverUsed: ActiveStorageEngine = storageMeta.active;
+    if (env.R2_BUCKET && (body.driver === 'cloudflare_r2' || !body.driver || body.driver === 'auto' || !hasEdgeS3Credentials(env, store))) {
+      await env.R2_BUCKET.put(key, bytes, {
+        httpMetadata: {
+          contentType,
+          cacheControl: 'public, max-age=31536000, immutable',
+        },
+        customMetadata: {
+          filename: cleanFile,
+          uploadedBy: actor.email || actor.uid,
+        },
+      });
+      driverUsed = 'cloudflare_r2';
+    } else if (hasEdgeS3Credentials(env, store)) {
+      let parsedStorage: Record<string, any> = {};
+      try {
+        parsedStorage = JSON.parse(store.platformSettings.storageConfigJson || '{}');
+      } catch {
+        parsedStorage = {};
+      }
+      const endpoint = assertValidHttpUrl(String(env.S3_ENDPOINT || parsedStorage.s3Endpoint));
+      const bucket = String(env.S3_BUCKET || parsedStorage.s3Bucket);
+      const objectUrl = `${endpoint.toString().replace(/\/+$/, '')}/${encodeURIComponent(bucket)}/${encodeURIComponent(key)}`;
+      const headers = await signAwsSigV4Headers({
+        method: 'PUT',
+        url: objectUrl,
+        region: String(env.S3_REGION || 'auto'),
+        accessKeyId: String(env.S3_ACCESS_KEY_ID),
+        secretAccessKey: String(env.S3_SECRET_ACCESS_KEY),
+        payload: bytes,
+        contentType,
+      });
+      const putRes = await fetch(objectUrl, { method: 'PUT', headers, body: bytes });
+      if (!putRes.ok) {
+        return jsonResponse({ error: `S3/R2 API upload failed (${putRes.status})` }, 502);
+      }
+      driverUsed = endpoint.hostname.includes('r2.cloudflarestorage.com')
+        ? 'cloudflare_r2'
+        : 's3_minio';
+    } else {
+      memoryStorageObjects.set(key, {
+        bytes,
+        meta: {
+          key,
+          driver: 'cloudflare_r2',
+          filename: cleanFile,
+          contentType,
+          size: bytes.byteLength,
+          url: `/api/cdn/media/${encodeURIComponent(key)}`,
+          merchantId: body.merchantId ? Number(body.merchantId) : null,
+          bookingId: body.bookingId ? Number(body.bookingId) : null,
+          visibility: 'public',
+          uploadedBy: actor.email || actor.uid,
+          createdAt,
+        },
+      });
+    }
+
+    const record: StorageObjectRecord = {
+      key,
+      driver: driverUsed,
+      filename: cleanFile,
+      contentType,
+      size: bytes.byteLength,
+      url: `/api/cdn/media/${encodeURIComponent(key)}`,
+      merchantId: body.merchantId ? Number(body.merchantId) : null,
+      bookingId: body.bookingId ? Number(body.bookingId) : null,
+      visibility: 'public',
+      uploadedBy: actor.email || actor.uid,
+      createdAt,
+    };
+
+    if (env.DB) {
+      await d1UpsertStorageObject(env.DB, record);
+    } else if (!memoryStorageObjects.has(key)) {
+      memoryStorageObjects.set(key, { meta: record, bytes });
+    }
+
+    appendEdgeAudit(store, actor, 'EDGE_STORAGE_UPLOAD', 'storage_object', key, {
+      driver: driverUsed,
+      size: bytes.byteLength,
+    });
+    return jsonResponse({ file: record }, 201);
+  }
+
+  const storageDelMatch = path.match(/^\/api\/storage\/files\/([^/]+)$/);
+  if (method === 'DELETE' && storageDelMatch) {
+    const adminErr = assertEdgeAdmin();
+    if (adminErr) return adminErr;
+    const key = sanitizeStorageKey(decodeURIComponent(storageDelMatch[1]));
+    if (env.R2_BUCKET) {
+      await env.R2_BUCKET.delete(key);
+    }
+    memoryStorageObjects.delete(key);
+    if (env.DB) {
+      await d1DeleteStorageObject(env.DB, key);
+    }
+    try {
+      const cache = (caches as any)?.default;
+      if (cache) {
+        await cache.delete(new Request(`${url.origin}/api/cdn/media/${encodeURIComponent(key)}`));
+      }
+    } catch {
+      // ignore if caches API unavailable
+    }
+    return jsonResponse({ deleted: true, key });
+  }
+
+  const cdnMediaMatch = path.match(/^\/api\/cdn\/media\/([^/]+)$/);
+  if (method === 'GET' && cdnMediaMatch) {
+    const key = sanitizeStorageKey(decodeURIComponent(cdnMediaMatch[1]));
+    try {
+      const cache = (caches as any)?.default;
+      if (cache) {
+        const hit = await cache.match(request);
+        if (hit) return hit;
+      }
+    } catch {
+      // ignore if caches API unavailable
+    }
+
+    let response: Response | null = null;
+    if (env.R2_BUCKET) {
+      const obj = await env.R2_BUCKET.get(key);
+      if (obj) {
+        const buf = await obj.arrayBuffer();
+        response = new Response(buf, {
+          status: 200,
+          headers: {
+            'Content-Type': obj.httpMetadata?.contentType || 'application/octet-stream',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          },
+        });
+      }
+    } else if (hasEdgeS3Credentials(env, store)) {
+      let parsedStorage: Record<string, any> = {};
+      try {
+        parsedStorage = JSON.parse(store.platformSettings.storageConfigJson || '{}');
+      } catch {
+        parsedStorage = {};
+      }
+      const endpoint = assertValidHttpUrl(String(env.S3_ENDPOINT || parsedStorage.s3Endpoint));
+      const bucket = String(env.S3_BUCKET || parsedStorage.s3Bucket);
+      const objectUrl = `${endpoint.toString().replace(/\/+$/, '')}/${encodeURIComponent(bucket)}/${encodeURIComponent(key)}`;
+      const headers = await signAwsSigV4Headers({
+        method: 'GET',
+        url: objectUrl,
+        region: String(env.S3_REGION || 'auto'),
+        accessKeyId: String(env.S3_ACCESS_KEY_ID),
+        secretAccessKey: String(env.S3_SECRET_ACCESS_KEY),
+      });
+      const s3Res = await fetch(objectUrl, { headers });
+      if (s3Res.ok) {
+        const buf = await s3Res.arrayBuffer();
+        response = new Response(buf, {
+          status: 200,
+          headers: {
+            'Content-Type': s3Res.headers.get('content-type') || 'application/octet-stream',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          },
+        });
+      }
+    } else if (memoryStorageObjects.has(key)) {
+      const mem = memoryStorageObjects.get(key)!;
+      const copy = new Uint8Array(mem.bytes.byteLength);
+      copy.set(mem.bytes);
+      response = new Response(copy.buffer, {
+        status: 200,
+        headers: {
+          'Content-Type': mem.meta.contentType || 'application/octet-stream',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        },
+      });
+    }
+
+    if (!response) {
+      return jsonResponse({ error: 'Media asset not found.' }, 404);
+    }
+
+    try {
+      const cache = (caches as any)?.default;
+      if (cache) {
+        await cache.put(request, response.clone());
+      }
+    } catch {
+      // ignore cache errors in tests
+    }
+    return response;
   }
 
   // 11. Support Tickets
@@ -2026,11 +2578,87 @@ async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Resp
 
   return jsonResponse(
     {
-      error: `Endpoint ${method} ${path} requires a full Node backend origin. Add ORIGIN_URL in Cloudflare Worker Variables/Secrets for persistent Production features.`,
+      error: `Endpoint ${method} ${path} requires a full Node backend origin. Add ORIGIN_URL or bind Cloudflare D1 in wrangler.toml for persistent Production features.`,
       edgeFallback: true,
     },
     404
   );
+}
+
+async function handleEdgeApi(request: Request, env: Env, url: URL): Promise<Response> {
+  const requestedDb = normalizeDbDriverSelection(env.DB_DRIVER || 'auto');
+  const useD1 = Boolean(env.DB) && requestedDb !== 'edge_memory';
+  const preAutoSeed = normalizeEdgeMode(env.APP_ENV || 'demo') !== 'production';
+
+  const store = useD1
+    ? await hydrateEdgeStoreFromD1(env.DB!, preAutoSeed)
+    : getMemoryEdgeStore();
+  const lastCronSweepAt = useD1 ? await d1GetKvMeta(env.DB!, 'lastCronSweepAt') : null;
+  const policy = getEdgeEnvironmentPolicy(env, store);
+  const { user: actor, created: actorCreated, demoBlocked } = await resolveEdgeActor(
+    request,
+    store,
+    env,
+    policy
+  );
+  if (demoBlocked) {
+    return jsonResponse(
+      {
+        error: `Demo session tokens are disabled in ${policy.mode} mode. Please sign in with Google SSO.`,
+      },
+      403
+    );
+  }
+
+  const response = await routeEdgeApi(
+    request,
+    env,
+    url,
+    store,
+    actor,
+    policy,
+    lastCronSweepAt
+  );
+
+  const method = request.method.toUpperCase();
+  const isMutation = method !== 'GET' && method !== 'HEAD';
+  if (useD1 && ((isMutation && response.status < 500) || actorCreated)) {
+    await persistEdgeStoreToD1(env.DB!, store);
+  }
+
+  return response;
+}
+
+async function runEdgeScheduledSweep(env: Env): Promise<{ checkedPending: number; sweptAt: string }> {
+  const sweptAt = new Date().toISOString();
+  const requestedDb = normalizeDbDriverSelection(env.DB_DRIVER || 'auto');
+  const useD1 = Boolean(env.DB) && requestedDb !== 'edge_memory';
+  const store = useD1
+    ? await hydrateEdgeStoreFromD1(env.DB!, normalizeEdgeMode(env.APP_ENV || 'demo') !== 'production')
+    : getMemoryEdgeStore();
+
+  const pendingBookings = store.bookings.filter((b) => b.status === 'pending_payment');
+  for (const booking of pendingBookings.slice(0, 10)) {
+    store.notificationsLog.unshift({
+      id: store.notificationsLog.length
+        ? Math.max(...store.notificationsLog.map((n) => n.id)) + 1
+        : 1,
+      bookingId: booking.id,
+      channel: 'whatsapp',
+      recipient: booking.customerWhatsapp || booking.customerEmail,
+      templateKey: 'cron_qris_payment_reminder',
+      messagePreview: `[Cron Sweep] Reminder pembayaran QRIS untuk ${booking.bookingCode} (${booking.venueName})`,
+      status: 'sent',
+      sentAt: sweptAt,
+    });
+  }
+
+  if (useD1) {
+    await d1SetKvMeta(env.DB!, 'lastCronSweepAt', sweptAt);
+    await persistEdgeStoreToD1(env.DB!, store);
+  }
+
+  return { checkedPending: pendingBookings.length, sweptAt };
 }
 
 export default {
@@ -2077,7 +2705,11 @@ export default {
     }
 
     if (url.pathname === '/sitemap.xml') {
-      const store = getEdgeStore();
+      const requestedDb = normalizeDbDriverSelection(env.DB_DRIVER || 'auto');
+      const useD1 = Boolean(env.DB) && requestedDb !== 'edge_memory';
+      const store = useD1
+        ? await hydrateEdgeStoreFromD1(env.DB!, true)
+        : getMemoryEdgeStore();
       const staticRoutes = [
         '/',
         '/studios',
@@ -2105,5 +2737,14 @@ export default {
     }
 
     return new Response('LensaStudio Cloudflare Worker Ready', { status: 200 });
+  },
+
+  async scheduled(_controller: unknown, env: Env, ctx?: { waitUntil: (p: Promise<unknown>) => void }) {
+    const job = runEdgeScheduledSweep(env);
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(job);
+    } else {
+      await job;
+    }
   },
 };

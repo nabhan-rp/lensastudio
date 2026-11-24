@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import type { StaffDepartment, UserRole } from '../types/platform.ts';
 
 export interface DemoAccountPreset {
@@ -77,10 +76,80 @@ export const DEMO_ACCOUNT_PRESETS: DemoAccountPreset[] = [
   },
 ];
 
-const DEMO_HMAC_SECRET =
-  (typeof process !== 'undefined' ? process.env?.DEMO_SESSION_SECRET : undefined) ||
-  (typeof process !== 'undefined' ? process.env?.DRIVE_VAULT_SECRET : undefined) ||
-  `lensastudio-demo-hmac-${typeof process !== 'undefined' && typeof process.cwd === 'function' ? process.cwd() : 'edge'}`;
+let ephemeralDemoSecret: Uint8Array | null = null;
+
+function getEphemeralSecretBytes(): Uint8Array {
+  if (!ephemeralDemoSecret) {
+    ephemeralDemoSecret = crypto.getRandomValues(new Uint8Array(32));
+  }
+  return ephemeralDemoSecret;
+}
+
+function resolveDemoHmacSecretBytes(secretOverride?: string): Uint8Array {
+  const envSecret =
+    (secretOverride || '').trim() ||
+    (typeof process !== 'undefined' ? process.env?.DEMO_SESSION_SECRET : undefined)?.trim() ||
+    (typeof process !== 'undefined' ? process.env?.DRIVE_VAULT_SECRET : undefined)?.trim();
+
+  if (envSecret) {
+    return new TextEncoder().encode(envSecret);
+  }
+  return getEphemeralSecretBytes();
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(b64Url: string): Uint8Array {
+  const b64 = b64Url.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = b64.padEnd(b64.length + ((4 - (b64.length % 4)) % 4), '=');
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+async function importHmacKey(secretBytes: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(secretBytes),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+}
+
+async function computeHmacBase64Url(data: string, secretOverride?: string): Promise<string> {
+  const key = await importHmacKey(resolveDemoHmacSecretBytes(secretOverride));
+  const sigBuf = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    toArrayBuffer(new TextEncoder().encode(data))
+  );
+  return bytesToBase64Url(new Uint8Array(sigBuf));
+}
 
 export interface DemoTokenPayload {
   uid: string;
@@ -92,7 +161,10 @@ export interface DemoTokenPayload {
   exp: number;
 }
 
-export function signDemoSessionToken(preset: DemoAccountPreset): string {
+export async function signDemoSessionToken(
+  preset: DemoAccountPreset,
+  secretOverride?: string
+): Promise<string> {
   const payload: DemoTokenPayload = {
     uid: preset.uid,
     email: preset.email,
@@ -102,31 +174,31 @@ export function signDemoSessionToken(preset: DemoAccountPreset): string {
     assignedMerchantId: preset.assignedMerchantId,
     exp: Date.now() + 12 * 60 * 60 * 1000,
   };
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', DEMO_HMAC_SECRET)
-    .update(encoded)
-    .digest('base64url');
+  const encoded = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const sig = await computeHmacBase64Url(encoded, secretOverride);
   return `demo_v1.${encoded}.${sig}`;
 }
 
-export function verifyDemoSessionToken(token: string): DemoTokenPayload | null {
+export async function verifyDemoSessionToken(
+  token: string,
+  secretOverride?: string
+): Promise<DemoTokenPayload | null> {
   if (!token.startsWith('demo_v1.')) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [, encoded, sig] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', DEMO_HMAC_SECRET)
-    .update(encoded)
-    .digest('base64url');
+  if (!encoded || !sig) return null;
 
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return null;
-  }
   try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as DemoTokenPayload;
+    const expectedSig = await computeHmacBase64Url(encoded, secretOverride);
+    const sigBytes = new TextEncoder().encode(sig);
+    const expectedBytes = new TextEncoder().encode(expectedSig);
+    if (!constantTimeEqual(sigBytes, expectedBytes)) {
+      return null;
+    }
+
+    const decodedJson = new TextDecoder().decode(base64UrlToBytes(encoded));
+    const parsed = JSON.parse(decodedJson) as DemoTokenPayload;
     if (!parsed?.uid || !parsed?.exp || parsed.exp < Date.now()) return null;
     return parsed;
   } catch {

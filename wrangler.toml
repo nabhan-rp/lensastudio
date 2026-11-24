@@ -10,3 +10,24 @@ directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = ["/api/*", "/sitemap.xml", "/robots.txt"]
+
+# ------------------------------------------------------------------------------
+# OPTIONAL 100% CLOUDFLARE NATIVE PERSISTENCE (D1 + R2 + CRON TRIGGERS)
+# Uncomment blocks below after creating D1 & R2 via Wrangler CLI:
+#   npx wrangler d1 create lensastudio-db
+#   npx wrangler d1 execute lensastudio-db --remote --file=migrations/d1/0001_init.sql
+#   npx wrangler r2 bucket create lensastudio-media
+# ------------------------------------------------------------------------------
+
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "lensastudio-db"
+# database_id = "YOUR_D1_DATABASE_ID"
+# migrations_dir = "migrations/d1"
+
+# [[r2_buckets]]
+# binding = "R2_BUCKET"
+# bucket_name = "lensastudio-media"
+
+# [triggers]
+# crons = ["*/15 * * * *"]

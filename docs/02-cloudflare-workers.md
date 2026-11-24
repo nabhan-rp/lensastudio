@@ -1,114 +1,65 @@
-# 02 — Cloudflare Workers & `ORIGIN_URL` Production Guide
+# 02 — Cloudflare Workers, D1+R2 Native & `ORIGIN_URL` Guide
 
-LensaStudio runs cleanly on **Cloudflare Workers + Static Assets** via [`wrangler.toml`](../wrangler.toml) and [`src/serverless/cloudflare-worker.ts`](../src/serverless/cloudflare-worker.ts).
+LensaStudio runs flexibly on **Cloudflare Workers + Static Assets** via [`wrangler.toml`](../wrangler.toml) and [`src/serverless/cloudflare-worker.ts`](../src/serverless/cloudflare-worker.ts).
 
 ---
 
 ## 1. How Cloudflare Workers Routing Works
 
-Look at [`wrangler.toml`](../wrangler.toml):
-
-```toml
-name = "lensastudio"
-main = "src/serverless/cloudflare-worker.ts"
-compatibility_date = "2026-01-01"
-compatibility_flags = ["nodejs_compat"]
-workers_dev = true
-preview_urls = true
-
-[assets]
-directory = "./dist"
-binding = "ASSETS"
-not_found_handling = "single-page-application"
-run_worker_first = ["/api/*", "/sitemap.xml", "/robots.txt"]
-```
-
+In [`wrangler.toml`](../wrangler.toml):
 - **Static & SPA Routes (`/`, `/studios`, `/dashboard`, `/blog/...`)**: Served directly from Cloudflare Assets `./dist` with `single-page-application` fallback (`index.html`).
-- **Worker-First Routes (`/api/*`, `/sitemap.xml`, `/robots.txt`)**: Intercepted by `cloudflare-worker.ts` before asset fallback so API calls never return HTML instead of JSON.
+- **Worker-First Routes (`/api/*`, `/sitemap.xml`, `/robots.txt`)**: Intercepted by `cloudflare-worker.ts` before asset fallback so API calls always return JSON.
 
 ---
 
-## 2. Two Operating Modes on Cloudflare Workers
+## 2. Three Operating Modes on Cloudflare Workers
 
-### Mode A: Standalone Edge Demo (Default — No `ORIGIN_URL`)
-When `ORIGIN_URL` is **not set**, `cloudflare-worker.ts` activates its built-in V8-isolate **Edge API Fallback**:
-- Loads full `INITIAL_SEED` merchants, packages, portfolio items, reviews, bookings, blog posts, and public API docs.
-- Supports interactive **Quick Demo Login** across all RBAC roles (`demo_super_admin`, `demo_merchant`, `demo_staff_finance`, `demo_customer`, etc.).
-- Supports **Dashboard Admin Actions** in isolate memory:
-  - Creating bookings + generating **EMVCo Dynamic QRIS** + 1-click Sandbox confirmations (`POST /api/bookings`, `POST /api/qris/generate-custom`, `GET /api/invoices/export?format=csv`).
-  - Updating Platform Branding & Settings (`PATCH /api/settings`), AI Feature Governance (`PATCH /api/governance/ai`), Blog Governance (`PATCH /api/governance/blog`), and KYC settings (`PATCH /api/governance/kyc`).
-  - Creating Merchants, Packages, Portfolio items, Reviews, Support Tickets, Blog Articles, Billing Plans/Invoices, Public API Keys (`lsk_live_...`), and verifying Custom Domains via **Cloudflare DNS-over-HTTPS (`cloudflare-dns.com/dns-query`)**.
-- **Important Caveat**: Worker isolate memory resets when Cloudflare recycles an isolate or across global PoPs. Edge mode is designed for previews, demos, and UI evaluation — not persistent production transactions.
+### Mode A: 100% Cloudflare Persistent Mode (Workers + D1 + R2 + Cron)
+Zero external backend server required. When you bind a **Cloudflare D1 (`DB`)** database and **Cloudflare R2 (`R2_BUCKET`)** bucket in `wrangler.toml`:
+- `dbDriverActive` upgrades to **`cloudflare_d1`** (`serverlessEdgeFallback: false`).
+- All CRUD operations (Merchants, Bookings, QRIS payments, Blog, Tickets, KYC, Custom Domains, Settings) persist permanently across isolates in SQLite D1.
+- Portfolio & media uploads (`POST /api/storage/upload`) write directly to **`env.R2_BUCKET`** and serve cached via `/api/cdn/media/:key`.
+- Runtime Environment switching (`Demo / Dev / Staging / Production`) unlocks in **Admin -> Infrastructure**.
+- Cron Triggers (`scheduled()`) automatically sweep pending QRIS bookings every 15 minutes.
 
-### Why Environment Mode Switching Is Locked on Serverless Edge
-Without `ORIGIN_URL`, there is **no PostgreSQL database** connected. Therefore:
-- `environmentPolicy.serverlessEdgeFallback` is set to `true` and `envLocked` is `true`.
-- In **Dashboard -> Platform Administration -> Infrastructure**, the interactive 4-tier switcher (`Demo / Dev / Staging / Production`) is replaced by a **Serverless Edge Locked** status panel with a quick upgrade tip.
-- Calling `PATCH /api/environment` directly returns HTTP `403` JSON explaining how to connect `ORIGIN_URL`.
+See full step-by-step setup in **[Guide 11 — 100% Cloudflare D1 + R2 & Hybrid Drivers](./11-cloudflare-d1-r2-hybrid.md)**.
+
+### Mode B: Standalone Zero-Config Edge Demo (No `DB` and No `ORIGIN_URL`)
+If neither `DB` nor `ORIGIN_URL` is configured, `cloudflare-worker.ts` activates its built-in V8-isolate **Edge API Fallback** (`dbDriverActive: "edge_memory"`):
+- Loads full `INITIAL_SEED` sample marketplace data, QRIS generator, billing, KYC providers, Blog, Tickets, and DoH Custom Domain checks.
+- **Environment Mode Switcher Is Locked (`envLocked: true`)**: Prevents accidental switching to `production` without a persistent database. Calling `PATCH /api/environment` returns HTTP `403`.
+
+### Mode C: External Origin Proxy (`ORIGIN_URL`)
+When `ORIGIN_URL` is set (Cloudflare Dashboard -> Settings -> Variables and Secrets, or `npx wrangler secret put ORIGIN_URL`), `cloudflare-worker.ts` transparently forwards `/api/*`, `/sitemap.xml`, and `/robots.txt` to your external Node/PostgreSQL server (Cloud Run, Railway, Render, VPS, or Cloudflare Containers).
 
 ---
 
-## 3. Deploying Standalone Edge Demo
+## 3. Deploying & Verifying on Cloudflare
 
-### Via Cloudflare Dashboard (Git Integration)
-1. Connect your repository in **Workers & Pages -> Create -> Workers**.
-2. Set:
-   - **Worker name**: `lensastudio` (matches `wrangler.toml`)
-   - **Build command**: `npm run build`
-   - **Deploy command**: `npx wrangler deploy`
-3. Deploy. Your app will be live on `https://lensastudio.<your-subdomain>.workers.dev`.
-
-### Via Wrangler CLI
 ```bash
 npm install
 npm run build
 npx wrangler deploy
 ```
 
-### Optional: Enable Real Gemini AI on Edge Demo
-Add your Gemini key as a Cloudflare Secret so FAQ & Concierge routes call Gemini directly from the Edge Worker:
+### Optional Secrets & Variables
 ```bash
 npx wrangler secret put GEMINI_API_KEY
+npx wrangler secret put DRIVE_VAULT_SECRET
+# Optional S3/MinIO or R2 S3-API credentials if not using native R2_BUCKET binding:
+npx wrangler secret put S3_ACCESS_KEY_ID
+npx wrangler secret put S3_SECRET_ACCESS_KEY
 ```
 
----
-
-## 4. Short Guide: Upgrading to Production (`ORIGIN_URL`)
-
-Whenever you are ready to run LensaStudio in **real Production mode with PostgreSQL**, you do **not** need to leave Cloudflare Workers or rebuild your Worker code:
-
-### Step 1: Deploy Your Node + PostgreSQL Backend Origin
-Run `npm run build && npm start` on **Google Cloud Run**, a **VPS**, **Railway**, or **Render** with:
-- `APP_ENV="production"`
-- `LOCK_APP_ENV="true"`
-- `SQL_HOST`, `SQL_USER`, `SQL_PASSWORD`, `SQL_DB_NAME`
-- `GEMINI_API_KEY`, `DRIVE_VAULT_SECRET`, and payment webhook secrets
-
-Verify `https://your-origin.example.com/api/bootstrap` returns `"dbDriverActive": "postgresql"` and `"mode": "production"`.
-
-### Step 2: Set `ORIGIN_URL` in Cloudflare Worker Variables & Secrets
-- **Cloudflare Dashboard**:
-  Go to **Workers & Pages -> `lensastudio` -> Settings -> Variables and Secrets -> + Add**, enter:
-  - Name: `ORIGIN_URL`
-  - Value: `https://your-origin.example.com` *(exact URL without trailing slash)*
-  Click **Deploy / Save**.
-- **Or via CLI**:
-  ```bash
-  npx wrangler secret put ORIGIN_URL
-  # Paste: https://your-origin.example.com
-  ```
-
-### Result Immediately After Adding `ORIGIN_URL`
-- `cloudflare-worker.ts` forwards `/api/*`, `/sitemap.xml`, and `/robots.txt` directly to `ORIGIN_URL` (preserving `X-Forwarded-Host`, cookies, and Authorization headers).
-- Edge Demo fallback is bypassed, `serverlessEdgeFallback` becomes `false`, and real PostgreSQL persistence, live QRIS webhooks, Drive CDN uploads, and WHMCS PDF/ZIP generation take effect immediately.
+Check live Worker status anytime at `GET /api/system/capabilities`.
 
 ---
 
-## 5. Troubleshooting Cloudflare Workers
+## 4. Troubleshooting Cloudflare Workers
 
 | Symptom | Cause & Solution |
 | :--- | :--- |
-| `Unexpected end of JSON input` | Ensure `run_worker_first = ["/api/*", "/sitemap.xml", "/robots.txt"]` is in `wrangler.toml` so `/api/*` never falls through to `index.html`. |
-| `ORIGIN_URL` proxy returns `502` | Confirm your Node origin is reachable over HTTPS on port 443 and does not have a trailing slash in `ORIGIN_URL`. |
-| Build fails on `vite.config.ts` | Uses `import.meta.dirname` (Node 20+). Set Node compatibility in Cloudflare build settings if using an older Node image (`NODE_VERSION = 20`). |
-| Edge data resets after a few minutes | Normal isolate lifecycle when `ORIGIN_URL` is unset. Connect `ORIGIN_URL` + PostgreSQL for permanent storage. |
+| `Unexpected end of JSON input` | Ensure `run_worker_first = ["/api/*", "/sitemap.xml", "/robots.txt"]` is in `wrangler.toml`. |
+| `ORIGIN_URL` proxy returns `502` | Confirm your Node origin is reachable over HTTPS and `ORIGIN_URL` has no trailing slash. |
+| Edge data resets on cold start | Worker is in `edge_memory` demo mode. Bind `DB` (`D1`) in `wrangler.toml` or set `ORIGIN_URL`. |
+| Real Google SSO returns 401 on Worker | Confirm `FIREBASE_PROJECT_ID` (defaults to `firebase-applet-config.json`) matches your Firebase web client app. |

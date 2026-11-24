@@ -18,6 +18,7 @@ import {
   PlatformSettings,
   Review,
   SupportTicket,
+  SystemCapabilities,
   TemplateAutoHideSummary,
   TenancyMode,
   TenantDomain,
@@ -119,6 +120,7 @@ interface DashboardWorkspaceProps {
   platformSettings: PlatformSettings;
   auditLogs: AuditLog[];
   environmentPolicy?: EnvironmentPolicy;
+  systemCapabilities?: SystemCapabilities;
   tenantDomains?: TenantDomain[];
   domainErrorLogs?: DomainErrorLog[];
   kycSubmissions?: KycSubmission[];
@@ -152,6 +154,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
   platformSettings,
   auditLogs,
   environmentPolicy,
+  systemCapabilities,
   tenantDomains = [],
   domainErrorLogs = [],
   kycSubmissions = [],
@@ -1790,13 +1793,13 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                     <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[11px] text-[var(--text-primary)] space-y-1">
                       <div className="font-semibold">
                         {language === 'id'
-                          ? 'Cara Beralih ke Mode Produksi / Non-Demo (Menambahkan ORIGIN_URL):'
-                          : 'Quick Guide — Switch to Production (Adding ORIGIN_URL):'}
+                          ? 'Cara Beralih ke Mode Produksi / Non-Demo (100% Cloudflare D1+R2 atau ORIGIN_URL):'
+                          : 'Quick Guide — Switch to Production (Cloudflare D1+R2 or ORIGIN_URL):'}
                       </div>
                       <p className="text-[var(--text-muted)]">
                         {language === 'id'
-                          ? '1. Deploy server Node (`npm start`) ke Cloud Run / Railway / VPS beserta database PostgreSQL (`DATABASE_URL` / `SQL_*`). 2. Buka Cloudflare Dashboard → Worker `lensastudio` → Settings → Variables and Secrets → tambah variabel `ORIGIN_URL` berisi URL backend HTTPS Anda. Pengubah mode & PostgreSQL langsung aktif otomatis tanpa rebuild.'
-                          : '1. Deploy the Node backend (`npm start`) to Cloud Run / Railway / VPS with PostgreSQL (`DATABASE_URL` / `SQL_*`). 2. In Cloudflare Dashboard → Worker `lensastudio` → Settings → Variables and Secrets, add `ORIGIN_URL` pointing to your HTTPS backend URL. Full runtime mode switching unlocks automatically with zero rebuild.'}
+                          ? 'Opsi 1 (100% Cloudflare): Buat D1 & R2 (`wrangler d1 create`, jalankan `migrations/d1/0001_init.sql`), aktifkan `[[d1_databases]]` (binding `DB`) & `[[r2_buckets]]` di `wrangler.toml`, lalu `npx wrangler deploy`. Opsi 2 (Self-Host / Container): Deploy server Node (`npm start`) + PostgreSQL lalu tambahkan Secret `ORIGIN_URL` pada Worker.'
+                          : 'Option 1 (100% Cloudflare): Provision D1 & R2 (`wrangler d1 create`, apply `migrations/d1/0001_init.sql`), enable `[[d1_databases]]` (`DB`) & `[[r2_buckets]]` in `wrangler.toml`, and run `npx wrangler deploy`. Option 2 (Self-Host / Container): Deploy Node (`npm start`) + PostgreSQL and set Worker Secret `ORIGIN_URL`.'}
                       </p>
                     </div>
                   </div>
@@ -1885,6 +1888,36 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                     </div>
                   </div>
                 </div>
+                {/* Live Hybrid Runtime Capabilities Strip */}
+                {systemCapabilities && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border-t border-[var(--border-hairline)] pt-4 font-mono-tabular">
+                    <div>
+                      <div className="text-[11px] text-[var(--text-muted)]">Runtime Posture</div>
+                      <div className="mt-0.5 font-semibold text-[var(--text-primary)] uppercase">
+                        {systemCapabilities.deploymentPosture}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[var(--text-muted)]">Active Object Storage</div>
+                      <div className="mt-0.5 font-semibold text-[var(--text-primary)] uppercase">
+                        {systemCapabilities.activeStorageEngine}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[var(--text-muted)]">Config Source</div>
+                      <div className="mt-0.5 font-semibold text-[var(--text-primary)] uppercase">
+                        {systemCapabilities.configSource}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[var(--text-muted)]">Persistence / Cron</div>
+                      <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                        {systemCapabilities.dbPersistent ? 'PERSISTENT' : 'EPHEMERAL'} ·{' '}
+                        {systemCapabilities.cronStatus.supported ? 'CRON OK' : 'NO CRON'}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Configurable DB & Serverless Endpoints */}
@@ -1901,10 +1934,14 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                       onChange={(e) => setDbJson({ ...dbJson, activeDriver: e.target.value })}
                       className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
                     >
+                      <option value="auto">Auto-Detect (D1 / PostgreSQL / Fallback)</option>
+                      <option value="cloudflare_d1">Cloudflare D1 (Serverless SQLite)</option>
                       <option value="cloudsql_postgresql">Cloud SQL PostgreSQL (Primary)</option>
+                      <option value="postgresql">Self-Hosted PostgreSQL (pg.Pool)</option>
                       <option value="neon_serverless">Neon Serverless Postgres</option>
                       <option value="supabase_pooler">Supabase Transaction Pooler</option>
                       <option value="aws_rds_aurora">AWS Aurora Serverless v2</option>
+                      <option value="local_json">Local JSON Fallback (.data/lensastudio-store.json)</option>
                     </select>
                   </div>
                   <div>
@@ -1935,15 +1972,16 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                       Serverless Deployment Target
                     </label>
                     <select
-                      value={dbJson.serverlessTarget || 'vercel_node_edge'}
+                      value={dbJson.serverlessTarget || 'cloudflare_workers_d1'}
                       onChange={(e) => setDbJson({ ...dbJson, serverlessTarget: e.target.value })}
                       className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
                     >
+                      <option value="cloudflare_workers_d1">Cloudflare Workers + D1 + R2 (100% Cloudflare)</option>
+                      <option value="cloudflare_workers">Cloudflare Workers (ORIGIN_URL / Containers)</option>
+                      <option value="self_hosted_docker">Self-Hosted Node / Docker / VPS</option>
                       <option value="vercel_node_edge">Vercel Serverless Functions</option>
                       <option value="netlify_functions">Netlify Functions</option>
-                      <option value="cloudflare_workers">Cloudflare Workers / Containers</option>
                       <option value="aws_lambda">AWS Lambda (API Gateway)</option>
-                      <option value="self_hosted_docker">Self-Hosted Node / Docker</option>
                     </select>
                   </div>
                   <button
@@ -1965,40 +2003,43 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
               <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 space-y-4">
                 <div className="flex items-center gap-2 font-display text-sm font-semibold">
                   <HardDrive className="w-4 h-4 text-[var(--accent-primary)]" />
-                  <span>Media Storage (S3 / R2 / Drive / GCS / Azure) & CDN</span>
+                  <span>Media Storage (R2 / S3 / MinIO / Local Disk / Drive) & CDN</span>
                 </div>
                 <div className="space-y-3">
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[var(--text-muted)] mb-1">Primary Delivery</label>
                       <select
-                        value={storageJson.primaryDriver || 'google_drive'}
+                        value={storageJson.explicitStorageDriver || storageJson.primaryDriver || 'auto'}
                         onChange={(e) =>
-                          setStorageJson({ ...storageJson, primaryDriver: e.target.value })
+                          setStorageJson({
+                            ...storageJson,
+                            primaryDriver: e.target.value,
+                            explicitStorageDriver: e.target.value,
+                          })
                         }
                         className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
                       >
-                        <option value="google_drive">Google Drive API</option>
-                        <option value="aws_s3">AWS S3</option>
-                        <option value="s3_compatible_r2">Cloudflare R2 / MinIO (S3)</option>
-                        <option value="gcs">Google Cloud Storage</option>
-                        <option value="azure_blob">Azure Blob Storage</option>
+                        <option value="auto">Auto-Detect (R2 → S3 → Drive → Local)</option>
+                        <option value="cloudflare_r2">Cloudflare R2 (Native Binding / S3 API)</option>
+                        <option value="s3_minio">AWS S3 / MinIO / Wasabi</option>
+                        <option value="google_drive">Google Drive CDN Vault</option>
+                        <option value="local_disk">Local Disk (Self-Hosted data/uploads)</option>
                       </select>
                     </div>
                     <div>
                       <label className="block text-[var(--text-muted)] mb-1">Backup Target</label>
                       <select
-                        value={storageJson.backupDriver || 'aws_s3'}
+                        value={storageJson.backupDriver || 'google_drive_backup'}
                         onChange={(e) =>
                           setStorageJson({ ...storageJson, backupDriver: e.target.value })
                         }
                         className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
                       >
                         <option value="google_drive_backup">Google Drive Backup (Private / Open)</option>
-                        <option value="aws_s3">AWS S3 Glacier / Archive</option>
-                        <option value="gcs">Google Cloud Storage</option>
-                        <option value="azure_blob">Azure Blob Cold</option>
-                        <option value="s3_compatible_r2">S3-Compatible MinIO</option>
+                        <option value="cloudflare_r2">Cloudflare R2 Archive Bucket</option>
+                        <option value="s3_minio">AWS S3 / MinIO Archive</option>
+                        <option value="local_disk">Local Disk (data/backups)</option>
                       </select>
                     </div>
                   </div>
@@ -2016,6 +2057,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                     <div className="grid grid-cols-2 gap-2">
                       <input
                         type="text"
+                        placeholder="https://<account>.r2.cloudflarestorage.com"
                         value={storageJson.s3Endpoint || ''}
                         onChange={(e) =>
                           setStorageJson({ ...storageJson, s3Endpoint: e.target.value })
@@ -2024,6 +2066,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                       />
                       <input
                         type="text"
+                        placeholder="lensastudio-media"
                         value={storageJson.s3Bucket || ''}
                         onChange={(e) => setStorageJson({ ...storageJson, s3Bucket: e.target.value })}
                         className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono-tabular"
@@ -2035,7 +2078,7 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                     onClick={() =>
                       handleSavePlatformSettings(
                         { storageConfigJson: JSON.stringify(storageJson) },
-                        'Multi-cloud storage & CDN configuration saved.'
+                        'Multi-driver storage & CDN configuration saved.'
                       )
                     }
                     className="px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer"

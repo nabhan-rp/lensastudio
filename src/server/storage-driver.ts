@@ -1,0 +1,455 @@
+import fs from 'fs';
+import path from 'path';
+import {
+  ActiveStorageEngine,
+  ConfigSourceType,
+  LensaConfigFileShape,
+  StorageDriverType,
+  StorageObjectRecord,
+  assertValidHttpUrl,
+  normalizeDbDriverSelection,
+  normalizeStorageDriverSelection,
+  sanitizeStorageKey,
+} from '../lib/runtime-config.ts';
+import { signAwsSigV4Headers } from '../serverless/edge-crypto.ts';
+
+let cachedConfigFile: { mtimeMs: number; data: LensaConfigFileShape } | null = null;
+
+export function readLensaConfigFile(): LensaConfigFileShape {
+  const configPath = path.resolve(process.cwd(), 'lensastudio.config.json');
+  try {
+    const stat = fs.statSync(configPath);
+    if (cachedConfigFile && cachedConfigFile.mtimeMs === stat.mtimeMs) {
+      return cachedConfigFile.data;
+    }
+    const raw = fs.readFileSync(configPath, 'utf-8');
+    const parsed = JSON.parse(raw) as LensaConfigFileShape;
+    cachedConfigFile = { mtimeMs: stat.mtimeMs, data: parsed };
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+
+export function resolveConfiguredDbPreference(dbEndpointsJson?: string): {
+  configuredDriver: ReturnType<typeof normalizeDbDriverSelection>;
+  source: ConfigSourceType;
+} {
+  let adminDriver = '';
+  try {
+    const parsed = dbEndpointsJson ? JSON.parse(dbEndpointsJson) : {};
+    adminDriver = String(parsed?.runtimeDbDriver || parsed?.activeDriver || '');
+  } catch {
+    adminDriver = '';
+  }
+
+  if (adminDriver && normalizeDbDriverSelection(adminDriver) !== 'auto') {
+    const normalizedAdmin = normalizeDbDriverSelection(adminDriver);
+    if (normalizedAdmin === 'json_fallback' || normalizedAdmin === 'cloudflare_d1') {
+      return { configuredDriver: normalizedAdmin, source: 'admin_ui' };
+    }
+  }
+
+  if (process.env.DB_DRIVER && normalizeDbDriverSelection(process.env.DB_DRIVER) !== 'auto') {
+    return {
+      configuredDriver: normalizeDbDriverSelection(process.env.DB_DRIVER),
+      source: 'env',
+    };
+  }
+
+  const fileCfg = readLensaConfigFile();
+  if (
+    fileCfg.database?.driver &&
+    normalizeDbDriverSelection(fileCfg.database.driver) !== 'auto'
+  ) {
+    return {
+      configuredDriver: normalizeDbDriverSelection(fileCfg.database.driver),
+      source: 'config_file',
+    };
+  }
+
+  return { configuredDriver: 'auto', source: 'default' };
+}
+
+export interface NodeStorageResolvedConfig {
+  configuredDriver: StorageDriverType;
+  activeEngine: ActiveStorageEngine;
+  source: ConfigSourceType;
+  localUploadDir: string;
+  localBackupDir: string;
+  s3Endpoint: string;
+  s3Bucket: string;
+  s3Region: string;
+  s3AccessKeyId: string;
+  s3SecretAccessKey: string;
+  cdnBaseUrl: string;
+  hasS3Credentials: boolean;
+  hasGoogleDriveVault: boolean;
+}
+
+export function resolveNodeStorageConfig(storageConfigJson?: string): NodeStorageResolvedConfig {
+  let adminCfg: Record<string, any> = {};
+  try {
+    adminCfg = storageConfigJson ? JSON.parse(storageConfigJson) : {};
+  } catch {
+    adminCfg = {};
+  }
+  const fileCfg = readLensaConfigFile();
+
+  const rawAdminDriver = String(adminCfg.primaryDriver || '');
+  const envDriver = String(process.env.STORAGE_DRIVER || '');
+  const fileDriver = String(fileCfg.storage?.driver || '');
+
+  let configuredDriver: StorageDriverType = 'auto';
+  let source: ConfigSourceType = 'default';
+
+  const normalizedAdmin = normalizeStorageDriverSelection(rawAdminDriver);
+  const normalizedEnv = normalizeStorageDriverSelection(envDriver);
+  const normalizedFile = normalizeStorageDriverSelection(fileDriver);
+
+  if (rawAdminDriver && normalizedAdmin !== 'auto') {
+    configuredDriver = normalizedAdmin;
+    source = 'admin_ui';
+  } else if (envDriver && normalizedEnv !== 'auto') {
+    configuredDriver = normalizedEnv;
+    source = 'env';
+  } else if (fileDriver && normalizedFile !== 'auto') {
+    configuredDriver = normalizedFile;
+    source = 'config_file';
+  }
+
+  const s3Endpoint = String(
+    process.env.S3_ENDPOINT || adminCfg.s3Endpoint || ''
+  ).trim();
+  const s3Bucket = String(process.env.S3_BUCKET || adminCfg.s3Bucket || '').trim();
+  const s3Region = String(process.env.S3_REGION || 'auto').trim();
+  const s3AccessKeyId = String(process.env.S3_ACCESS_KEY_ID || '').trim();
+  const s3SecretAccessKey = String(process.env.S3_SECRET_ACCESS_KEY || '').trim();
+  const hasS3Credentials = Boolean(
+    s3Endpoint && s3Bucket && s3AccessKeyId && s3SecretAccessKey
+  );
+  const hasGoogleDriveVault = Boolean(adminCfg?.googleDriveCdn?.cdnAuthMeta?.linked);
+
+  const rawLocalUploadDir =
+    process.env.LOCAL_STORAGE_DIR || fileCfg.storage?.localUploadDir || 'data/uploads';
+  const rawLocalBackupDir =
+    process.env.LOCAL_BACKUP_DIR || fileCfg.storage?.localBackupDir || 'data/backups';
+
+  const localUploadDir = path.resolve(process.cwd(), rawLocalUploadDir);
+  const localBackupDir = path.resolve(process.cwd(), rawLocalBackupDir);
+
+  let activeEngine: ActiveStorageEngine;
+  if (configuredDriver === 'local_disk') {
+    activeEngine = 'local_disk';
+  } else if (configuredDriver === 'cloudflare_r2' && hasS3Credentials) {
+    activeEngine = 'cloudflare_r2';
+  } else if (configuredDriver === 's3_minio' && hasS3Credentials) {
+    activeEngine = 's3_minio';
+  } else if (configuredDriver === 'google_drive' && hasGoogleDriveVault) {
+    activeEngine = 'google_drive';
+  } else if (hasS3Credentials) {
+    activeEngine = s3Endpoint.includes('r2.cloudflarestorage.com')
+      ? 'cloudflare_r2'
+      : 's3_minio';
+  } else if (hasGoogleDriveVault) {
+    activeEngine = 'google_drive';
+  } else {
+    activeEngine = 'local_disk';
+  }
+
+  return {
+    configuredDriver,
+    activeEngine,
+    source,
+    localUploadDir,
+    localBackupDir,
+    s3Endpoint,
+    s3Bucket,
+    s3Region,
+    s3AccessKeyId,
+    s3SecretAccessKey,
+    cdnBaseUrl: String(process.env.CDN_BASE_URL || adminCfg.cdnBaseUrl || '').trim(),
+    hasS3Credentials,
+    hasGoogleDriveVault,
+  };
+}
+
+export function resolveActiveNodeStorageEngine(storageConfigJson?: string): {
+  active: ActiveStorageEngine;
+  configured: StorageDriverType;
+  source: ConfigSourceType;
+} {
+  const cfg = resolveNodeStorageConfig(storageConfigJson);
+  return {
+    active: cfg.activeEngine,
+    configured: cfg.configuredDriver,
+    source: cfg.source,
+  };
+}
+
+function resolveConfinedPath(baseDir: string, unsafeKey: string): string {
+  const safeName = sanitizeStorageKey(unsafeKey);
+  const resolvedBase = path.resolve(baseDir);
+  if (!fs.existsSync(resolvedBase)) {
+    fs.mkdirSync(resolvedBase, { recursive: true });
+  }
+  const resolvedFile = path.resolve(resolvedBase, safeName);
+  if (resolvedFile !== resolvedBase && !resolvedFile.startsWith(resolvedBase + path.sep)) {
+    throw new Error('Blocked invalid storage path outside confined directory.');
+  }
+  return resolvedFile;
+}
+
+function buildS3ObjectUrl(endpoint: string, bucket: string, key: string): string {
+  const base = assertValidHttpUrl(endpoint);
+  const trimmedPath = base.pathname.replace(/\/+$/, '');
+  return `${base.origin}${trimmedPath}/${encodeURIComponent(bucket)}/${encodeURIComponent(key)}`;
+}
+
+export async function uploadToNodeStorage(params: {
+  storageConfigJson?: string;
+  filename: string;
+  contentType: string;
+  buffer: Buffer;
+  merchantId?: number | null;
+  bookingId?: number | null;
+  uploadedBy?: string;
+  preferredDriver?: string;
+}): Promise<StorageObjectRecord> {
+  const cfg = resolveNodeStorageConfig(params.storageConfigJson);
+  const requestedEngine = params.preferredDriver
+    ? normalizeStorageDriverSelection(params.preferredDriver)
+    : cfg.activeEngine;
+  const targetEngine: ActiveStorageEngine =
+    requestedEngine === 'cloudflare_r2' || requestedEngine === 's3_minio'
+      ? cfg.hasS3Credentials
+        ? requestedEngine
+        : 'local_disk'
+      : requestedEngine === 'local_disk'
+        ? 'local_disk'
+        : cfg.activeEngine === 'google_drive'
+          ? 'local_disk'
+          : cfg.activeEngine;
+
+  const cleanName = sanitizeStorageKey(params.filename);
+  const key = `${Date.now()}-${cleanName}`;
+  const contentType = params.contentType || 'application/octet-stream';
+  const createdAt = new Date().toISOString();
+  const publicUrl = cfg.cdnBaseUrl
+    ? `${cfg.cdnBaseUrl.replace(/\/+$/, '')}/${key}`
+    : `/api/cdn/media/${encodeURIComponent(key)}`;
+  const bytes = new Uint8Array(params.buffer);
+
+  if ((targetEngine === 's3_minio' || targetEngine === 'cloudflare_r2') && cfg.hasS3Credentials) {
+    const objectUrl = buildS3ObjectUrl(cfg.s3Endpoint, cfg.s3Bucket, key);
+    const headers = await signAwsSigV4Headers({
+      method: 'PUT',
+      url: objectUrl,
+      region: cfg.s3Region,
+      accessKeyId: cfg.s3AccessKeyId,
+      secretAccessKey: cfg.s3SecretAccessKey,
+      payload: bytes,
+      contentType,
+    });
+    const putRes = await fetch(objectUrl, {
+      method: 'PUT',
+      headers,
+      body: bytes,
+    });
+    if (!putRes.ok) {
+      const errText = await putRes.text().catch(() => '');
+      throw new Error(`S3/R2 upload failed (${putRes.status}): ${errText.slice(0, 180)}`);
+    }
+    return {
+      key,
+      driver: targetEngine,
+      filename: cleanName,
+      contentType,
+      size: bytes.byteLength,
+      url: publicUrl,
+      merchantId: params.merchantId ?? null,
+      bookingId: params.bookingId ?? null,
+      visibility: 'public',
+      uploadedBy: params.uploadedBy || 'system',
+      createdAt,
+    };
+  }
+
+  const filePath = resolveConfinedPath(cfg.localUploadDir, key);
+  const metaPath = resolveConfinedPath(cfg.localUploadDir, `${key}.meta.json`);
+  fs.writeFileSync(filePath, params.buffer);
+  const record: StorageObjectRecord = {
+    key,
+    driver: 'local_disk',
+    filename: cleanName,
+    contentType,
+    size: params.buffer.byteLength,
+    url: `/api/cdn/media/${encodeURIComponent(key)}`,
+    merchantId: params.merchantId ?? null,
+    bookingId: params.bookingId ?? null,
+    visibility: 'public',
+    uploadedBy: params.uploadedBy || 'system',
+    createdAt,
+  };
+  fs.writeFileSync(metaPath, JSON.stringify(record, null, 2), 'utf-8');
+  return record;
+}
+
+export async function listNodeStorageFiles(
+  storageConfigJson?: string
+): Promise<StorageObjectRecord[]> {
+  const cfg = resolveNodeStorageConfig(storageConfigJson);
+  const combined: StorageObjectRecord[] = [];
+
+  if ((cfg.activeEngine === 's3_minio' || cfg.activeEngine === 'cloudflare_r2') && cfg.hasS3Credentials) {
+    try {
+      const base = assertValidHttpUrl(cfg.s3Endpoint);
+      const trimmedPath = base.pathname.replace(/\/+$/, '');
+      const listUrl = `${base.origin}${trimmedPath}/${encodeURIComponent(cfg.s3Bucket)}?list-type=2&max-keys=100`;
+      const headers = await signAwsSigV4Headers({
+        method: 'GET',
+        url: listUrl,
+        region: cfg.s3Region,
+        accessKeyId: cfg.s3AccessKeyId,
+        secretAccessKey: cfg.s3SecretAccessKey,
+      });
+      const res = await fetch(listUrl, { method: 'GET', headers });
+      if (res.ok) {
+        const xml = await res.text();
+        const contentsMatches = xml.match(/<Contents>[\s\S]*?<\/Contents>/g) || [];
+        for (const block of contentsMatches) {
+          const key = (block.match(/<Key>([\s\S]*?)<\/Key>/)?.[1] || '').trim();
+          const size = Number(block.match(/<Size>(\d+)<\/Size>/)?.[1] || 0);
+          const lastMod = (block.match(/<LastModified>([\s\S]*?)<\/LastModified>/)?.[1] || '').trim();
+          if (key) {
+            combined.push({
+              key,
+              driver: cfg.activeEngine,
+              filename: key.replace(/^\d+-/, ''),
+              contentType: 'application/octet-stream',
+              size,
+              url: `/api/cdn/media/${encodeURIComponent(key)}`,
+              visibility: 'public',
+              createdAt: lastMod || new Date().toISOString(),
+            });
+          }
+        }
+        return combined;
+      }
+    } catch {
+      // Fallback to local disk entries if S3 endpoint is temporarily unreachable
+    }
+  }
+
+  if (fs.existsSync(cfg.localUploadDir)) {
+    const entries = fs.readdirSync(cfg.localUploadDir);
+    for (const entry of entries) {
+      if (!entry.endsWith('.meta.json')) continue;
+      try {
+        const metaFile = resolveConfinedPath(cfg.localUploadDir, entry);
+        const parsed = JSON.parse(fs.readFileSync(metaFile, 'utf-8')) as StorageObjectRecord;
+        if (parsed?.key) combined.push(parsed);
+      } catch {
+        // ignore corrupted sidecar
+      }
+    }
+  }
+  combined.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return combined;
+}
+
+export async function readNodeStorageObject(params: {
+  storageConfigJson?: string;
+  key: string;
+}): Promise<{ buffer: Buffer; contentType: string; filename: string } | null> {
+  const cfg = resolveNodeStorageConfig(params.storageConfigJson);
+  const key = sanitizeStorageKey(params.key);
+
+  try {
+    const filePath = resolveConfinedPath(cfg.localUploadDir, key);
+    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      const metaPath = resolveConfinedPath(cfg.localUploadDir, `${key}.meta.json`);
+      let contentType = 'application/octet-stream';
+      let filename = key;
+      if (fs.existsSync(metaPath)) {
+        try {
+          const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as StorageObjectRecord;
+          contentType = meta.contentType || contentType;
+          filename = meta.filename || filename;
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        buffer: fs.readFileSync(filePath),
+        contentType,
+        filename,
+      };
+    }
+  } catch {
+    // ignore local error and check S3/R2
+  }
+
+  if (cfg.hasS3Credentials) {
+    const objectUrl = buildS3ObjectUrl(cfg.s3Endpoint, cfg.s3Bucket, key);
+    const headers = await signAwsSigV4Headers({
+      method: 'GET',
+      url: objectUrl,
+      region: cfg.s3Region,
+      accessKeyId: cfg.s3AccessKeyId,
+      secretAccessKey: cfg.s3SecretAccessKey,
+    });
+    const res = await fetch(objectUrl, { method: 'GET', headers });
+    if (res.ok) {
+      const buf = await res.arrayBuffer();
+      return {
+        buffer: Buffer.from(buf),
+        contentType: res.headers.get('content-type') || 'application/octet-stream',
+        filename: key.replace(/^\d+-/, ''),
+      };
+    }
+  }
+
+  return null;
+}
+
+export async function deleteNodeStorageObject(params: {
+  storageConfigJson?: string;
+  key: string;
+}): Promise<boolean> {
+  const cfg = resolveNodeStorageConfig(params.storageConfigJson);
+  const key = sanitizeStorageKey(params.key);
+  let removed = false;
+
+  try {
+    const filePath = resolveConfinedPath(cfg.localUploadDir, key);
+    const metaPath = resolveConfinedPath(cfg.localUploadDir, `${key}.meta.json`);
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+      removed = true;
+    }
+    if (fs.existsSync(metaPath)) {
+      fs.unlinkSync(metaPath);
+      removed = true;
+    }
+  } catch {
+    // ignore
+  }
+
+  if (cfg.hasS3Credentials) {
+    const objectUrl = buildS3ObjectUrl(cfg.s3Endpoint, cfg.s3Bucket, key);
+    const headers = await signAwsSigV4Headers({
+      method: 'DELETE',
+      url: objectUrl,
+      region: cfg.s3Region,
+      accessKeyId: cfg.s3AccessKeyId,
+      secretAccessKey: cfg.s3SecretAccessKey,
+    });
+    const res = await fetch(objectUrl, { method: 'DELETE', headers });
+    if (res.ok || res.status === 204) {
+      removed = true;
+    }
+  }
+
+  return removed;
+}

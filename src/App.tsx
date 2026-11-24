@@ -560,6 +560,7 @@ export default function App() {
             }}
             auditLogs={data.auditLogs}
             environmentPolicy={data.environmentPolicy}
+            systemCapabilities={data.systemCapabilities}
             tenantDomains={data.tenantDomains}
             domainErrorLogs={data.domainErrorLogs}
             kycSubmissions={data.kycSubmissions}

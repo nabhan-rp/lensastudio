@@ -1,3 +1,20 @@
+import type {
+  ActiveDbEngine,
+  ActiveStorageEngine,
+  ConfigSourceType,
+  SystemCapabilities as RuntimeSystemCapabilities,
+} from '../lib/runtime-config.ts';
+
+export type {
+  ActiveDbEngine,
+  ActiveStorageEngine,
+  ConfigSourceType,
+  DbDriverType,
+  StorageDriverType,
+  StorageObjectRecord,
+  SystemCapabilities,
+} from '../lib/runtime-config.ts';
+
 export type UserRole =
   | 'super_admin'
   | 'admin'
@@ -482,7 +499,9 @@ export interface EnvironmentPolicy {
   autoSeedDemoData: boolean;
   enforceStrictAdminRbac: boolean;
   exposeVerboseErrors: boolean;
-  dbDriverActive: 'postgresql' | 'json_fallback';
+  dbDriverActive: ActiveDbEngine;
+  storageDriverActive?: ActiveStorageEngine;
+  configSource?: ConfigSourceType;
 }
 
 export interface DomainPropagationResolverResult {
@@ -702,4 +721,5 @@ export interface BootstrapPayload {
   cdnVaultStatus?: CdnVaultPublicStatus;
   templateAutoHideSummary?: TemplateAutoHideSummary;
   demoAuthAvailable?: boolean;
+  systemCapabilities?: RuntimeSystemCapabilities;
 }

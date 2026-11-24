@@ -19,7 +19,7 @@ async function resolveDemoTokenIfAllowed(token: string): Promise<DecodedIdToken 
     err.status = 403;
     throw err;
   }
-  const verified = verifyDemoSessionToken(token);
+  const verified = await verifyDemoSessionToken(token);
   if (!verified) return null;
   return {
     uid: verified.uid,

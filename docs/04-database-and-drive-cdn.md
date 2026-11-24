@@ -1,56 +1,63 @@
-# 04 — PostgreSQL, JSON Fallback & Google Drive CDN Vault
+# 04 — Multi-Database, Multi-Storage & Google Drive CDN Vault
 
-LensaStudio uses Drizzle ORM (`src/db/schema.ts`) over PostgreSQL (`pg`) with strict production safety rules, per-section Template Auto-Hide, and an AES-256-GCM encrypted Google Drive CDN Vault.
+LensaStudio supports swappable database engines (`DB_DRIVER`), swappable media storage drivers (`STORAGE_DRIVER`), per-section Template Auto-Hide, and an AES-256-GCM encrypted Google Drive CDN Vault.
 
 ---
 
-## 1. Environment Modes & Database Behavior
+## 1. Hybrid Database Engines (`DB_DRIVER`)
 
-Managed via [`src/lib/env-policy.ts`](../src/lib/env-policy.ts) and [`src/db/repository.ts`](../src/db/repository.ts):
+| Engine | Configured Via | Runtime Behavior |
+| :--- | :--- | :--- |
+| **`cloudflare_d1`** | `[[d1_databases]]` (`DB` binding in `wrangler.toml`) | Full persistent serverless SQLite at Cloudflare Edge (`migrations/d1/0001_init.sql`). Parameterized `db.batch()` sync & `storage_objects` metadata table. |
+| **`postgresql`** | `SQL_*` / `DATABASE_URL` env vars | Primary Node.js engine using `pg.Pool` + Drizzle ORM (`src/db/schema.ts`). |
+| **`json_fallback`** | `DB_DRIVER="json_fallback"` or automatic fallback outside `production` | Persists locally to `.data/lensastudio-store.json` for zero-setup development & single-node evaluation. |
+| **`edge_memory`** | Worker without `DB` or `ORIGIN_URL` | Ephemeral V8 isolate seed state (`envLocked: true`) for live public demos. |
 
-| Mode (`APP_ENV`) | DB Driver Fallback | `StrictSqlUnavailableError` (HTTP 503) | Auto-Seed Demo Data | Admin RBAC |
+---
+
+## 2. Environment Modes & Database Enforcement
+
+Managed via [`src/lib/env-policy.ts`](../src/lib/env-policy.ts), [`src/db/repository.ts`](../src/db/repository.ts), and `cloudflare-worker.ts`:
+
+| Mode (`APP_ENV`) | Fallback Behavior | `StrictSqlUnavailableError` (HTTP 503) | Auto-Seed Demo Data | Admin RBAC & Demo Tokens |
 | :--- | :--- | :--- | :--- | :--- |
-| `demo` | Allowed (JSON / Edge isolate) | Disabled | Enabled | Relaxed for demo testers |
-| `development` | Allowed | Disabled | Enabled | Relaxed for local dev |
-| `staging` | Allowed | Disabled | Enabled | **Strict** |
-| `production` | **Disabled (`requireStrictSql: true`)** | **Enforced if PostgreSQL is down** | **Disabled** | **Strict** |
+| `demo` | Allowed (JSON / Edge isolate) | Disabled | Enabled | Demo tokens allowed; relaxed RBAC |
+| `development` | Allowed | Disabled | Enabled | Demo tokens + Dev Diagnostics active |
+| `staging` | Allowed | Disabled | Enabled | **Strict RBAC (`demo_v1.*` rejected 403)** |
+| `production` | **Disabled (`requireStrictSql: true`)** | **Enforced if PostgreSQL is down** | **Disabled** | **Strict RBAC (`demo_v1.*` rejected 403)** |
 
 To prevent accidental UI downgrades in live deployments, set `LOCK_APP_ENV="true"` alongside `APP_ENV="production"`.
 
 ---
 
-## 2. Template Auto-Hide Mode (`templateVisibility`)
+## 3. Multi-Driver Object Storage (`/api/storage/*`)
 
-LensaStudio can cleanly strip sample seed cards in production without requiring a database wipe:
-- **`auto` (Recommended)**: Once real non-demo data exists in a section (e.g., real Merchants, Packages, Portfolio items, or Blog posts), demo/template seed items for that specific section automatically hide while empty sections still show helpful samples until populated.
-- **`always_show`**: Always renders seed templates alongside live records (ideal for showcasing a full marketplace in demos).
+Configure storage driver precedence across **Admin UI -> Infrastructure / Drive CDN & Storage**, **Environment Variables (`STORAGE_DRIVER`, `S3_*`, `LOCAL_STORAGE_DIR`)**, or **`lensastudio.config.json`**:
+
+1. **Cloudflare R2**: Uses native `env.R2_BUCKET` binding on Workers or WebCrypto AWS SigV4 over `S3_ENDPOINT` on Node.
+2. **AWS S3 / MinIO / Wasabi (`s3_minio`)**: Standard S3 PUT/GET/DELETE/LIST v2 signed with WebCrypto SigV4 (`src/serverless/edge-crypto.ts`). Works identically on Node and Workers.
+3. **Confined Local Disk (`local_disk`)**: Self-hosted Node filesystem storage inside `data/uploads/` (guarded with `path.resolve` + trailing separator confinement to block path traversal).
+4. **Google Drive CDN Vault (`google_drive`)**: Stores media assets on an isolated Google Drive account.
+
+All R2, S3/MinIO, and Local Disk uploads are served through `/api/cdn/media/:key` with immutable Edge caching.
+
+---
+
+## 4. Template Auto-Hide Mode (`templateVisibility`)
+
+- **`auto` (Recommended)**: Automatically hides seeded sample cards per collection once real data exists while keeping empty sections populated.
+- **`always_show`**: Always displays seeded templates alongside real data.
 - **`always_hide`**: Strictly hides all seed templates across every page.
 
-Configure this in **Dashboard -> Platform Administration -> Platform Settings** (`PATCH /api/settings`).
-
 ---
 
-## 3. Google Drive CDN Vault (Isolated Storage Account)
+## 5. Google Drive CDN Vault (Isolated Storage Account)
 
 LensaStudio strictly separates:
-1. **Your Personal Login Account** (e.g., `akunsaya@gmail.com` via Google SSO) — used only for authentication and personal optional Calendar/Drive backups.
-2. **Your Dedicated CDN Storage Account** (e.g., `cdnsaya@gmail.com`) — used solely for public studio/portfolio image hosting and CDN delivery.
+1. **Personal Login SSO** (e.g., `akunsaya@gmail.com`) — authentication only.
+2. **Dedicated CDN Storage Account** (e.g., `cdnsaya@gmail.com`) — public portfolio hosting and backups.
 
-### How Encryption Works (`src/lib/encrypted-vault.ts`)
-- Credentials (Google **Service Account JSON** or **OAuth2 Client ID / Secret / Refresh Token**) are encrypted on the backend using **AES-256-GCM** with an `scrypt`-derived 32-byte key seeded by `DRIVE_VAULT_SECRET`.
-- Private keys and tokens are **never** serialized back in `/api/bootstrap` or any public endpoint; clients receive only masked public status (`linked: true`, `linkedCdnEmail`, `authMode`).
-
-### Linking the Dedicated CDN Vault
-1. Open **Dashboard -> Admin -> Drive CDN & Storage**.
-2. Choose **Service Account JSON** *(recommended for server automation)* or **OAuth2 Refresh Token**.
-3. Provide your target Google Drive Folder ID (optional root folder) and paste credentials.
-4. Click **Save & Encrypt CDN Vault** (`POST /api/drive/cdn-auth`).
-5. Click **Verify Connection & Test Upload** to confirm write/public-read access.
-
----
-
-## 4. Platform Backup & Restore Snapshots
-
-Platform administrators can export/import snapshots (`GET /api/backup`, `POST /api/backup/restore`) or sync backups directly to:
-- **Google Drive Private `appDataFolder`** (hidden from casual Drive browsing)
-- **Visible Open Drive Folder** (`LensaStudio Backups`)
+### Encryption & Security
+- Node server encrypts Service Account JSON and OAuth2 Refresh Tokens using **AES-256-GCM** (`scrypt` key seeded by `DRIVE_VAULT_SECRET`).
+- Edge Worker supports **WebCrypto PBKDF2 + AES-256-GCM** (`src/serverless/edge-crypto.ts`).
+- Secrets are never serialized back in `/api/bootstrap`; clients only inspect `cdnVaultStatus`.
