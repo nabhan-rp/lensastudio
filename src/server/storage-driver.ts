@@ -1,19 +1,41 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
+  ActiveBackupEngine,
   ActiveStorageEngine,
+  BackupSnapshotMeta,
   ConfigSourceType,
   LensaConfigFileShape,
   StorageDriverType,
   StorageObjectRecord,
   assertValidHttpUrl,
+  normalizeBackupDriverSelection,
   normalizeDbDriverSelection,
   normalizeStorageDriverSelection,
   sanitizeStorageKey,
 } from '../lib/runtime-config.ts';
-import { signAwsSigV4Headers } from '../serverless/edge-crypto.ts';
+import {
+  decryptJsonEdge,
+  encryptJsonEdge,
+  signAwsSigV4Headers,
+} from '../serverless/edge-crypto.ts';
 
 let cachedConfigFile: { mtimeMs: number; data: LensaConfigFileShape } | null = null;
+let ephemeralBackupSecret: string | null = null;
+
+function getBackupEncryptionSecret(): string {
+  const configured = (
+    process.env.BACKUP_ENCRYPTION_KEY ||
+    process.env.DRIVE_VAULT_SECRET ||
+    ''
+  ).trim();
+  if (configured) return configured;
+  if (!ephemeralBackupSecret) {
+    ephemeralBackupSecret = crypto.randomBytes(32).toString('base64url');
+  }
+  return ephemeralBackupSecret;
+}
 
 export function readLensaConfigFile(): LensaConfigFileShape {
   const configPath = path.resolve(process.cwd(), 'lensastudio.config.json');
@@ -43,11 +65,9 @@ export function resolveConfiguredDbPreference(dbEndpointsJson?: string): {
     adminDriver = '';
   }
 
-  if (adminDriver && normalizeDbDriverSelection(adminDriver) !== 'auto') {
-    const normalizedAdmin = normalizeDbDriverSelection(adminDriver);
-    if (normalizedAdmin === 'json_fallback' || normalizedAdmin === 'cloudflare_d1') {
-      return { configuredDriver: normalizedAdmin, source: 'admin_ui' };
-    }
+  const normalizedAdmin = normalizeDbDriverSelection(adminDriver);
+  if (adminDriver && normalizedAdmin !== 'auto') {
+    return { configuredDriver: normalizedAdmin, source: 'admin_ui' };
   }
 
   if (process.env.DB_DRIVER && normalizeDbDriverSelection(process.env.DB_DRIVER) !== 'auto') {
@@ -74,6 +94,7 @@ export function resolveConfiguredDbPreference(dbEndpointsJson?: string): {
 export interface NodeStorageResolvedConfig {
   configuredDriver: StorageDriverType;
   activeEngine: ActiveStorageEngine;
+  backupEngine: ActiveBackupEngine;
   source: ConfigSourceType;
   localUploadDir: string;
   localBackupDir: string;
@@ -96,7 +117,9 @@ export function resolveNodeStorageConfig(storageConfigJson?: string): NodeStorag
   }
   const fileCfg = readLensaConfigFile();
 
-  const rawAdminDriver = String(adminCfg.primaryDriver || '');
+  const rawAdminDriver = String(
+    adminCfg.explicitStorageDriver || adminCfg.primaryDriver || ''
+  );
   const envDriver = String(process.env.STORAGE_DRIVER || '');
   const fileDriver = String(fileCfg.storage?.driver || '');
 
@@ -157,9 +180,28 @@ export function resolveNodeStorageConfig(storageConfigJson?: string): NodeStorag
     activeEngine = 'local_disk';
   }
 
+  const rawBackupDriver = normalizeBackupDriverSelection(
+    String(adminCfg.backupDriver || fileCfg.storage?.backupDriver || 'auto')
+  );
+  let backupEngine: ActiveBackupEngine = 'local_disk';
+  if (rawBackupDriver === 'cloudflare_r2' && hasS3Credentials) {
+    backupEngine = 'cloudflare_r2';
+  } else if (rawBackupDriver === 's3_minio' && hasS3Credentials) {
+    backupEngine = 's3_minio';
+  } else if (rawBackupDriver === 'google_drive_backup') {
+    backupEngine = 'google_drive_backup';
+  } else if (rawBackupDriver === 'local_disk') {
+    backupEngine = 'local_disk';
+  } else if (hasS3Credentials) {
+    backupEngine = s3Endpoint.includes('r2.cloudflarestorage.com')
+      ? 'cloudflare_r2'
+      : 's3_minio';
+  }
+
   return {
     configuredDriver,
     activeEngine,
+    backupEngine,
     source,
     localUploadDir,
     localBackupDir,
@@ -168,7 +210,9 @@ export function resolveNodeStorageConfig(storageConfigJson?: string): NodeStorag
     s3Region,
     s3AccessKeyId,
     s3SecretAccessKey,
-    cdnBaseUrl: String(process.env.CDN_BASE_URL || adminCfg.cdnBaseUrl || '').trim(),
+    cdnBaseUrl: String(
+      process.env.CDN_BASE_URL || adminCfg.cdnBaseUrl || fileCfg.storage?.cdnBaseUrl || ''
+    ).trim(),
     hasS3Credentials,
     hasGoogleDriveVault,
   };
@@ -177,12 +221,14 @@ export function resolveNodeStorageConfig(storageConfigJson?: string): NodeStorag
 export function resolveActiveNodeStorageEngine(storageConfigJson?: string): {
   active: ActiveStorageEngine;
   configured: StorageDriverType;
+  backupEngine: ActiveBackupEngine;
   source: ConfigSourceType;
 } {
   const cfg = resolveNodeStorageConfig(storageConfigJson);
   return {
     active: cfg.activeEngine,
     configured: cfg.configuredDriver,
+    backupEngine: cfg.backupEngine,
     source: cfg.source,
   };
 }
@@ -203,7 +249,12 @@ function resolveConfinedPath(baseDir: string, unsafeKey: string): string {
 function buildS3ObjectUrl(endpoint: string, bucket: string, key: string): string {
   const base = assertValidHttpUrl(endpoint);
   const trimmedPath = base.pathname.replace(/\/+$/, '');
-  return `${base.origin}${trimmedPath}/${encodeURIComponent(bucket)}/${encodeURIComponent(key)}`;
+  const encodedPath = key
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return `${base.origin}${trimmedPath}/${encodeURIComponent(bucket)}/${encodedPath}`;
 }
 
 export async function uploadToNodeStorage(params: {
@@ -215,6 +266,8 @@ export async function uploadToNodeStorage(params: {
   bookingId?: number | null;
   uploadedBy?: string;
   preferredDriver?: string;
+  visibility?: 'public' | 'private';
+  scope?: 'media' | 'kyc_attachment';
 }): Promise<StorageObjectRecord> {
   const cfg = resolveNodeStorageConfig(params.storageConfigJson);
   const requestedEngine = params.preferredDriver
@@ -231,13 +284,26 @@ export async function uploadToNodeStorage(params: {
           ? 'local_disk'
           : cfg.activeEngine;
 
+  const visibility: 'public' | 'private' =
+    params.visibility === 'private' || params.scope === 'kyc_attachment' ? 'private' : 'public';
+  const scope: 'media' | 'kyc_attachment' =
+    params.scope === 'kyc_attachment' ? 'kyc_attachment' : 'media';
+
   const cleanName = sanitizeStorageKey(params.filename);
-  const key = `${Date.now()}-${cleanName}`;
+  const prefix = visibility === 'private' ? 'kyc-priv-' : '';
+  const key = `${prefix}${Date.now()}-${cleanName}`;
   const contentType = params.contentType || 'application/octet-stream';
   const createdAt = new Date().toISOString();
-  const publicUrl = cfg.cdnBaseUrl
-    ? `${cfg.cdnBaseUrl.replace(/\/+$/, '')}/${key}`
-    : `/api/cdn/media/${encodeURIComponent(key)}`;
+  const hasCustomExternalCdn =
+    Boolean(cfg.cdnBaseUrl) &&
+    cfg.cdnBaseUrl !== 'https://cdn.lensastudio.id' &&
+    targetEngine !== 'local_disk';
+  const publicUrl =
+    visibility === 'private'
+      ? `/api/storage/private/${encodeURIComponent(key)}`
+      : hasCustomExternalCdn
+        ? `${cfg.cdnBaseUrl.replace(/\/+$/, '')}/${key}`
+        : `/api/cdn/media/${encodeURIComponent(key)}`;
   const bytes = new Uint8Array(params.buffer);
 
   if ((targetEngine === 's3_minio' || targetEngine === 'cloudflare_r2') && cfg.hasS3Credentials) {
@@ -269,7 +335,8 @@ export async function uploadToNodeStorage(params: {
       url: publicUrl,
       merchantId: params.merchantId ?? null,
       bookingId: params.bookingId ?? null,
-      visibility: 'public',
+      visibility,
+      scope,
       uploadedBy: params.uploadedBy || 'system',
       createdAt,
     };
@@ -284,10 +351,11 @@ export async function uploadToNodeStorage(params: {
     filename: cleanName,
     contentType,
     size: params.buffer.byteLength,
-    url: `/api/cdn/media/${encodeURIComponent(key)}`,
+    url: publicUrl,
     merchantId: params.merchantId ?? null,
     bookingId: params.bookingId ?? null,
-    visibility: 'public',
+    visibility,
+    scope,
     uploadedBy: params.uploadedBy || 'system',
     createdAt,
   };
@@ -296,10 +364,12 @@ export async function uploadToNodeStorage(params: {
 }
 
 export async function listNodeStorageFiles(
-  storageConfigJson?: string
+  storageConfigJson?: string,
+  options?: { includePrivate?: boolean }
 ): Promise<StorageObjectRecord[]> {
   const cfg = resolveNodeStorageConfig(storageConfigJson);
   const combined: StorageObjectRecord[] = [];
+  const includePrivate = Boolean(options?.includePrivate);
 
   if ((cfg.activeEngine === 's3_minio' || cfg.activeEngine === 'cloudflare_r2') && cfg.hasS3Credentials) {
     try {
@@ -321,15 +391,20 @@ export async function listNodeStorageFiles(
           const key = (block.match(/<Key>([\s\S]*?)<\/Key>/)?.[1] || '').trim();
           const size = Number(block.match(/<Size>(\d+)<\/Size>/)?.[1] || 0);
           const lastMod = (block.match(/<LastModified>([\s\S]*?)<\/LastModified>/)?.[1] || '').trim();
-          if (key) {
+          if (key && !key.startsWith('backups/')) {
+            const isPriv = key.startsWith('kyc-priv-');
+            if (!includePrivate && isPriv) continue;
             combined.push({
               key,
               driver: cfg.activeEngine,
-              filename: key.replace(/^\d+-/, ''),
+              filename: key.replace(/^(kyc-priv-)?\d+-/, ''),
               contentType: 'application/octet-stream',
               size,
-              url: `/api/cdn/media/${encodeURIComponent(key)}`,
-              visibility: 'public',
+              url: isPriv
+                ? `/api/storage/private/${encodeURIComponent(key)}`
+                : `/api/cdn/media/${encodeURIComponent(key)}`,
+              visibility: isPriv ? 'private' : 'public',
+              scope: isPriv ? 'kyc_attachment' : 'media',
               createdAt: lastMod || new Date().toISOString(),
             });
           }
@@ -348,7 +423,12 @@ export async function listNodeStorageFiles(
       try {
         const metaFile = resolveConfinedPath(cfg.localUploadDir, entry);
         const parsed = JSON.parse(fs.readFileSync(metaFile, 'utf-8')) as StorageObjectRecord;
-        if (parsed?.key) combined.push(parsed);
+        if (parsed?.key) {
+          if (!includePrivate && (parsed.visibility === 'private' || parsed.key.startsWith('kyc-priv-'))) {
+            continue;
+          }
+          combined.push(parsed);
+        }
       } catch {
         // ignore corrupted sidecar
       }
@@ -361,9 +441,16 @@ export async function listNodeStorageFiles(
 export async function readNodeStorageObject(params: {
   storageConfigJson?: string;
   key: string;
-}): Promise<{ buffer: Buffer; contentType: string; filename: string } | null> {
+}): Promise<{
+  buffer: Buffer;
+  contentType: string;
+  filename: string;
+  visibility: 'public' | 'private';
+  uploadedBy?: string;
+} | null> {
   const cfg = resolveNodeStorageConfig(params.storageConfigJson);
   const key = sanitizeStorageKey(params.key);
+  const keyIsPrivate = key.startsWith('kyc-priv-');
 
   try {
     const filePath = resolveConfinedPath(cfg.localUploadDir, key);
@@ -371,11 +458,15 @@ export async function readNodeStorageObject(params: {
       const metaPath = resolveConfinedPath(cfg.localUploadDir, `${key}.meta.json`);
       let contentType = 'application/octet-stream';
       let filename = key;
+      let visibility: 'public' | 'private' = keyIsPrivate ? 'private' : 'public';
+      let uploadedBy: string | undefined;
       if (fs.existsSync(metaPath)) {
         try {
           const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as StorageObjectRecord;
           contentType = meta.contentType || contentType;
           filename = meta.filename || filename;
+          visibility = meta.visibility === 'private' || keyIsPrivate ? 'private' : 'public';
+          uploadedBy = meta.uploadedBy;
         } catch {
           // ignore
         }
@@ -384,6 +475,8 @@ export async function readNodeStorageObject(params: {
         buffer: fs.readFileSync(filePath),
         contentType,
         filename,
+        visibility,
+        uploadedBy,
       };
     }
   } catch {
@@ -405,7 +498,8 @@ export async function readNodeStorageObject(params: {
       return {
         buffer: Buffer.from(buf),
         contentType: res.headers.get('content-type') || 'application/octet-stream',
-        filename: key.replace(/^\d+-/, ''),
+        filename: key.replace(/^(kyc-priv-)?\d+-/, ''),
+        visibility: keyIsPrivate ? 'private' : 'public',
       };
     }
   }
@@ -438,6 +532,273 @@ export async function deleteNodeStorageObject(params: {
 
   if (cfg.hasS3Credentials) {
     const objectUrl = buildS3ObjectUrl(cfg.s3Endpoint, cfg.s3Bucket, key);
+    const headers = await signAwsSigV4Headers({
+      method: 'DELETE',
+      url: objectUrl,
+      region: cfg.s3Region,
+      accessKeyId: cfg.s3AccessKeyId,
+      secretAccessKey: cfg.s3SecretAccessKey,
+    });
+    const res = await fetch(objectUrl, { method: 'DELETE', headers });
+    if (res.ok || res.status === 204) {
+      removed = true;
+    }
+  }
+
+  return removed;
+}
+
+// ==================== MULTI-DRIVER ENCRYPTED BACKUP SNAPSHOTS ====================
+
+export async function saveNodeBackupSnapshot(params: {
+  storageConfigJson?: string;
+  snapshot: Record<string, any>;
+  actorEmail: string;
+  preferredDriver?: string;
+}): Promise<BackupSnapshotMeta> {
+  const cfg = resolveNodeStorageConfig(params.storageConfigJson);
+  const requested = params.preferredDriver
+    ? normalizeBackupDriverSelection(params.preferredDriver)
+    : cfg.backupEngine;
+
+  let targetEngine: ActiveBackupEngine = 'local_disk';
+  if ((requested === 'cloudflare_r2' || requested === 's3_minio') && cfg.hasS3Credentials) {
+    targetEngine = requested;
+  } else if (requested === 'local_disk') {
+    targetEngine = 'local_disk';
+  } else if (cfg.backupEngine === 'cloudflare_r2' || cfg.backupEngine === 's3_minio') {
+    targetEngine = cfg.hasS3Credentials ? cfg.backupEngine : 'local_disk';
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const key = `lensastudio-backup-${stamp}.lsbk.json`;
+  const createdAt = new Date().toISOString();
+  const envelopeStr = await encryptJsonEdge(params.snapshot, getBackupEncryptionSecret());
+  const payloadStr = JSON.stringify(
+    {
+      format: 'lensastudio-encrypted-backup-v1',
+      createdAt,
+      createdBy: params.actorEmail,
+      counts: params.snapshot.counts || {},
+      envelope: JSON.parse(envelopeStr),
+    },
+    null,
+    2
+  );
+  const buffer = Buffer.from(payloadStr, 'utf-8');
+
+  if ((targetEngine === 'cloudflare_r2' || targetEngine === 's3_minio') && cfg.hasS3Credentials) {
+    const s3Key = `backups/${key}`;
+    const objectUrl = buildS3ObjectUrl(cfg.s3Endpoint, cfg.s3Bucket, s3Key);
+    const bytes = new Uint8Array(buffer);
+    const headers = await signAwsSigV4Headers({
+      method: 'PUT',
+      url: objectUrl,
+      region: cfg.s3Region,
+      accessKeyId: cfg.s3AccessKeyId,
+      secretAccessKey: cfg.s3SecretAccessKey,
+      payload: bytes,
+      contentType: 'application/json',
+    });
+    const res = await fetch(objectUrl, { method: 'PUT', headers, body: bytes });
+    if (!res.ok) {
+      throw new Error(`Backup upload to ${targetEngine} failed (${res.status})`);
+    }
+  } else {
+    targetEngine = 'local_disk';
+    const filePath = resolveConfinedPath(cfg.localBackupDir, key);
+    const metaPath = resolveConfinedPath(cfg.localBackupDir, `${key}.meta.json`);
+    fs.writeFileSync(filePath, buffer);
+    const meta: BackupSnapshotMeta = {
+      key,
+      driver: 'local_disk',
+      filename: key,
+      size: buffer.byteLength,
+      encrypted: true,
+      createdBy: params.actorEmail,
+      createdAt,
+      counts: params.snapshot.counts || {},
+    };
+    fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf-8');
+    return meta;
+  }
+
+  return {
+    key,
+    driver: targetEngine,
+    filename: key,
+    size: buffer.byteLength,
+    encrypted: true,
+    createdBy: params.actorEmail,
+    createdAt,
+    counts: params.snapshot.counts || {},
+  };
+}
+
+export async function listNodeBackupSnapshots(
+  storageConfigJson?: string
+): Promise<{ activeDriver: ActiveBackupEngine; snapshots: BackupSnapshotMeta[] }> {
+  const cfg = resolveNodeStorageConfig(storageConfigJson);
+  const snapshots: BackupSnapshotMeta[] = [];
+
+  if (cfg.hasS3Credentials) {
+    try {
+      const base = assertValidHttpUrl(cfg.s3Endpoint);
+      const trimmedPath = base.pathname.replace(/\/+$/, '');
+      const listUrl = `${base.origin}${trimmedPath}/${encodeURIComponent(cfg.s3Bucket)}?list-type=2&prefix=backups%2F&max-keys=100`;
+      const headers = await signAwsSigV4Headers({
+        method: 'GET',
+        url: listUrl,
+        region: cfg.s3Region,
+        accessKeyId: cfg.s3AccessKeyId,
+        secretAccessKey: cfg.s3SecretAccessKey,
+      });
+      const res = await fetch(listUrl, { method: 'GET', headers });
+      if (res.ok) {
+        const xml = await res.text();
+        const contentsMatches = xml.match(/<Contents>[\s\S]*?<\/Contents>/g) || [];
+        for (const block of contentsMatches) {
+          const fullKey = (block.match(/<Key>([\s\S]*?)<\/Key>/)?.[1] || '').trim();
+          const size = Number(block.match(/<Size>(\d+)<\/Size>/)?.[1] || 0);
+          const lastMod = (block.match(/<LastModified>([\s\S]*?)<\/LastModified>/)?.[1] || '').trim();
+          const shortKey = sanitizeStorageKey(fullKey.replace(/^backups\//, ''));
+          if (shortKey && shortKey.endsWith('.lsbk.json')) {
+            snapshots.push({
+              key: shortKey,
+              driver: cfg.s3Endpoint.includes('r2.cloudflarestorage.com') ? 'cloudflare_r2' : 's3_minio',
+              filename: shortKey,
+              size,
+              encrypted: true,
+              createdBy: 'server-vault',
+              createdAt: lastMod || new Date().toISOString(),
+            });
+          }
+        }
+      }
+    } catch {
+      // Fallback to local disk backup listing
+    }
+  }
+
+  if (fs.existsSync(cfg.localBackupDir)) {
+    const entries = fs.readdirSync(cfg.localBackupDir);
+    for (const entry of entries) {
+      if (!entry.endsWith('.meta.json')) continue;
+      try {
+        const metaFile = resolveConfinedPath(cfg.localBackupDir, entry);
+        const parsed = JSON.parse(fs.readFileSync(metaFile, 'utf-8')) as BackupSnapshotMeta;
+        if (parsed?.key && !snapshots.some((s) => s.key === parsed.key)) {
+          snapshots.push(parsed);
+        }
+      } catch {
+        // ignore corrupted meta
+      }
+    }
+  }
+
+  snapshots.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return { activeDriver: cfg.backupEngine, snapshots };
+}
+
+export async function readNodeBackupSnapshot(params: {
+  storageConfigJson?: string;
+  key: string;
+}): Promise<{ meta: BackupSnapshotMeta; snapshot: Record<string, any> } | null> {
+  const cfg = resolveNodeStorageConfig(params.storageConfigJson);
+  const key = sanitizeStorageKey(params.key);
+  let rawText: string | null = null;
+  let driver: ActiveBackupEngine = 'local_disk';
+  let size = 0;
+
+  try {
+    const filePath = resolveConfinedPath(cfg.localBackupDir, key);
+    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      const buf = fs.readFileSync(filePath);
+      rawText = buf.toString('utf-8');
+      size = buf.byteLength;
+    }
+  } catch {
+    // try S3/R2
+  }
+
+  if (!rawText && cfg.hasS3Credentials) {
+    const objectUrl = buildS3ObjectUrl(cfg.s3Endpoint, cfg.s3Bucket, `backups/${key}`);
+    const headers = await signAwsSigV4Headers({
+      method: 'GET',
+      url: objectUrl,
+      region: cfg.s3Region,
+      accessKeyId: cfg.s3AccessKeyId,
+      secretAccessKey: cfg.s3SecretAccessKey,
+    });
+    const res = await fetch(objectUrl, { method: 'GET', headers });
+    if (res.ok) {
+      rawText = await res.text();
+      size = Buffer.byteLength(rawText, 'utf-8');
+      driver = cfg.s3Endpoint.includes('r2.cloudflarestorage.com') ? 'cloudflare_r2' : 's3_minio';
+    }
+  }
+
+  if (!rawText) return null;
+
+  const wrapper = JSON.parse(rawText);
+  let snapshot: Record<string, any> | null = null;
+  if (wrapper?.envelope) {
+    snapshot = await decryptJsonEdge<Record<string, any>>(
+      JSON.stringify(wrapper.envelope),
+      getBackupEncryptionSecret()
+    );
+  } else if (wrapper?.v === 2 && wrapper?.ciphertext) {
+    snapshot = await decryptJsonEdge<Record<string, any>>(rawText, getBackupEncryptionSecret());
+  } else if (wrapper?.schemaVersion) {
+    snapshot = wrapper;
+  }
+
+  if (!snapshot) {
+    throw new Error(
+      'Unable to decrypt backup snapshot. Verify BACKUP_ENCRYPTION_KEY or DRIVE_VAULT_SECRET matches.'
+    );
+  }
+
+  return {
+    meta: {
+      key,
+      driver,
+      filename: key,
+      size,
+      encrypted: true,
+      createdBy: wrapper?.createdBy || 'admin',
+      createdAt: wrapper?.createdAt || new Date().toISOString(),
+      counts: wrapper?.counts || snapshot?.counts || {},
+    },
+    snapshot,
+  };
+}
+
+export async function deleteNodeBackupSnapshot(params: {
+  storageConfigJson?: string;
+  key: string;
+}): Promise<boolean> {
+  const cfg = resolveNodeStorageConfig(params.storageConfigJson);
+  const key = sanitizeStorageKey(params.key);
+  let removed = false;
+
+  try {
+    const filePath = resolveConfinedPath(cfg.localBackupDir, key);
+    const metaPath = resolveConfinedPath(cfg.localBackupDir, `${key}.meta.json`);
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+      removed = true;
+    }
+    if (fs.existsSync(metaPath)) {
+      fs.unlinkSync(metaPath);
+      removed = true;
+    }
+  } catch {
+    // ignore
+  }
+
+  if (cfg.hasS3Credentials) {
+    const objectUrl = buildS3ObjectUrl(cfg.s3Endpoint, cfg.s3Bucket, `backups/${key}`);
     const headers = await signAwsSigV4Headers({
       method: 'DELETE',
       url: objectUrl,

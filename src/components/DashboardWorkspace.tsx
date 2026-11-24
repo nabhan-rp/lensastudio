@@ -289,6 +289,14 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
     }
   }, [platformSettings.storageConfigJson]);
 
+  React.useEffect(() => {
+    try {
+      setDbJson(JSON.parse(platformSettings.dbEndpointsJson || '{}'));
+    } catch {
+      // keep current
+    }
+  }, [platformSettings.dbEndpointsJson]);
+
   // Theme CSS & XML Studio states
   const [themeXml, setThemeXml] = React.useState(platformSettings.activeThemeXml);
   const [customCss, setCustomCss] = React.useState(platformSettings.customCss);
@@ -1930,7 +1938,11 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                   <div>
                     <label className="block text-[var(--text-muted)] mb-1">Active DB Driver</label>
                     <select
-                      value={dbJson.activeDriver || 'cloudsql_postgresql'}
+                      value={
+                        dbJson.activeDriver === 'local_json'
+                          ? 'json_fallback'
+                          : dbJson.activeDriver || systemCapabilities?.configuredDbDriver || 'auto'
+                      }
                       onChange={(e) => setDbJson({ ...dbJson, activeDriver: e.target.value })}
                       className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
                     >
@@ -1941,7 +1953,8 @@ export const DashboardWorkspace: React.FC<DashboardWorkspaceProps> = ({
                       <option value="neon_serverless">Neon Serverless Postgres</option>
                       <option value="supabase_pooler">Supabase Transaction Pooler</option>
                       <option value="aws_rds_aurora">AWS Aurora Serverless v2</option>
-                      <option value="local_json">Local JSON Fallback (.data/lensastudio-store.json)</option>
+                      <option value="json_fallback">Local JSON Fallback (.data/lensastudio-store.json)</option>
+                      <option value="edge_memory">Edge Isolate Memory (Workers Sandbox)</option>
                     </select>
                   </div>
                   <div>

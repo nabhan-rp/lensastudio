@@ -23,6 +23,7 @@ import {
   getActiveEnvironmentPolicy,
   getBlogPostById,
   getBootstrapData,
+  getKycSubmissionById,
   getPaymentAndBookingById,
   getPlatformSettingsRecord,
   getRawApiKeysList,
@@ -131,6 +132,7 @@ import {
   resolveEffectiveKycProvider,
 } from '../lib/kyc-adapters.ts';
 import {
+  buildFullBackupSnapshot,
   deleteDriveAppFile,
   fetchDriveBackupSnapshotJson,
   getDriveStorageConfig,
@@ -169,11 +171,15 @@ import {
   type SystemCapabilities,
 } from '../lib/runtime-config.ts';
 import {
+  deleteNodeBackupSnapshot,
   deleteNodeStorageObject,
+  listNodeBackupSnapshots,
   listNodeStorageFiles,
   readLensaConfigFile,
+  readNodeBackupSnapshot,
   readNodeStorageObject,
   resolveActiveNodeStorageEngine,
+  saveNodeBackupSnapshot,
   uploadToNodeStorage,
 } from './storage-driver.ts';
 import { apiV1Router } from './api-v1.ts';
@@ -1986,9 +1992,12 @@ apiRouter.delete('/drive/cdn/files/:fileId', requireAuth, async (req: AuthReques
 apiRouter.get('/storage/status', async (_req, res) => {
   try {
     const capabilities = await buildNodeSystemCapabilities();
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const storageMeta = resolveActiveNodeStorageEngine(rawStorageJson);
     res.json({
       activeDriver: capabilities.activeStorageEngine,
       configuredDriver: capabilities.configuredStorageDriver,
+      backupDriver: storageMeta.backupEngine,
       availableDrivers: capabilities.availableStorageDrivers,
       bindings: capabilities.bindings,
     });
@@ -1999,10 +2008,14 @@ apiRouter.get('/storage/status', async (_req, res) => {
   }
 });
 
-apiRouter.get('/storage/files', requireAuth, async (_req, res) => {
+apiRouter.get('/storage/files', requireAuth, async (req: AuthRequest, res) => {
   try {
     const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
-    const files = await listNodeStorageFiles(rawStorageJson);
+    const includePrivate = req.query.includePrivate === 'true';
+    if (includePrivate) {
+      await assertAdminIfStrict(req);
+    }
+    const files = await listNodeStorageFiles(rawStorageJson, { includePrivate });
     const capabilities = await buildNodeSystemCapabilities();
     res.json({
       activeDriver: capabilities.activeStorageEngine,
@@ -2028,6 +2041,13 @@ apiRouter.post('/storage/upload', requireAuth, async (req: AuthRequest, res) => 
       ? contentBase64.split(',').pop() || ''
       : contentBase64;
     const buffer = Buffer.from(cleanBase64, 'base64');
+    if (buffer.byteLength > 15 * 1024 * 1024) {
+      return res.status(400).json({ error: 'File size exceeds 15 MB upload limit.' });
+    }
+    const scope = body.scope === 'kyc_attachment' ? 'kyc_attachment' : 'media';
+    const visibility =
+      body.visibility === 'private' || scope === 'kyc_attachment' ? 'private' : 'public';
+
     const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
     const file = await uploadToNodeStorage({
       storageConfigJson: rawStorageJson,
@@ -2038,16 +2058,18 @@ apiRouter.post('/storage/upload', requireAuth, async (req: AuthRequest, res) => 
       bookingId: body.bookingId ? Number(body.bookingId) : null,
       uploadedBy: req.user!.email || req.user!.uid,
       preferredDriver: body.driver,
+      visibility,
+      scope,
     });
 
     await appendAuditLog({
       actorUid: req.user!.uid,
       actorEmail: req.user!.email || 'user',
       actorRole: 'admin',
-      action: 'HYBRID_STORAGE_OBJECT_UPLOADED',
+      action: scope === 'kyc_attachment' ? 'KYC_ATTACHMENT_UPLOADED' : 'HYBRID_STORAGE_OBJECT_UPLOADED',
       resourceType: 'storage_object',
       resourceId: file.key,
-      metadata: { driver: file.driver, size: file.size, url: file.url },
+      metadata: { driver: file.driver, size: file.size, visibility: file.visibility, scope },
       ipAddress: req.ip,
     }).catch(() => {});
 
@@ -2088,6 +2110,150 @@ apiRouter.delete('/storage/files/:key', requireAuth, async (req: AuthRequest, re
   }
 });
 
+apiRouter.get('/storage/private/:key', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await getActorWithCapabilities(req);
+    const key = sanitizeStorageKey(String(req.params.key || ''));
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const found = await readNodeStorageObject({ storageConfigJson: rawStorageJson, key });
+    if (!found) {
+      return res.status(404).json({ error: 'Private storage object not found.' });
+    }
+    const isOwner =
+      Boolean(found.uploadedBy) &&
+      (found.uploadedBy === req.user!.email || found.uploadedBy === req.user!.uid);
+    if (!actor.caps.canReviewKyc && !isOwner) {
+      return res.status(403).json({ error: 'Forbidden: Private attachment access denied.' });
+    }
+    res.setHeader('Content-Type', found.contentType);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', `inline; filename="${sanitizeStorageKey(found.filename)}"`);
+    res.send(found.buffer);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to read private storage object',
+    });
+  }
+});
+
+apiRouter.get('/storage/backups', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const result = await listNodeBackupSnapshots(rawStorageJson);
+    res.json(result);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to list backup snapshots',
+    });
+  }
+});
+
+apiRouter.post('/storage/backups', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const snapshot = await buildFullBackupSnapshot(
+      req.user!.email || req.user!.uid,
+      true
+    );
+    const meta = await saveNodeBackupSnapshot({
+      storageConfigJson: rawStorageJson,
+      snapshot,
+      actorEmail: req.user!.email || req.user!.uid,
+      preferredDriver: req.body?.driver,
+    });
+
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'MULTI_DRIVER_BACKUP_CREATED',
+      resourceType: 'backup_snapshot',
+      resourceId: meta.key,
+      metadata: { driver: meta.driver, size: meta.size, encrypted: meta.encrypted },
+      ipAddress: req.ip,
+    }).catch(() => {});
+
+    res.status(201).json({ snapshot: meta });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to create encrypted backup snapshot',
+    });
+  }
+});
+
+apiRouter.get('/storage/backups/:key/download', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const key = sanitizeStorageKey(String(req.params.key || ''));
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const found = await readNodeBackupSnapshot({ storageConfigJson: rawStorageJson, key });
+    if (!found) {
+      return res.status(404).json({ error: 'Backup snapshot not found.' });
+    }
+    res.json({ fileName: found.meta.filename, meta: found.meta, snapshot: found.snapshot });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to download backup snapshot',
+    });
+  }
+});
+
+apiRouter.post('/storage/backups/:key/restore', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const key = sanitizeStorageKey(String(req.params.key || ''));
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const found = await readNodeBackupSnapshot({ storageConfigJson: rawStorageJson, key });
+    if (!found) {
+      return res.status(404).json({ error: 'Backup snapshot not found.' });
+    }
+    const restored = await restoreFullSnapshot(found.snapshot);
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'MULTI_DRIVER_BACKUP_RESTORED',
+      resourceType: 'backup_snapshot',
+      resourceId: key,
+      metadata: { driver: found.meta.driver, counts: restored.counts },
+      ipAddress: req.ip,
+    }).catch(() => {});
+    res.json({ fileName: found.meta.filename, driver: found.meta.driver, ...restored });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Backup restore failed',
+    });
+  }
+});
+
+apiRouter.delete('/storage/backups/:key', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await assertAdminIfStrict(req);
+    const key = sanitizeStorageKey(String(req.params.key || ''));
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const deleted = await deleteNodeBackupSnapshot({ storageConfigJson: rawStorageJson, key });
+    if (!deleted) {
+      return res.status(404).json({ error: 'Backup snapshot not found.' });
+    }
+    await appendAuditLog({
+      actorUid: req.user!.uid,
+      actorEmail: req.user!.email || 'admin',
+      actorRole: 'admin',
+      action: 'MULTI_DRIVER_BACKUP_DELETED',
+      resourceType: 'backup_snapshot',
+      resourceId: key,
+      ipAddress: req.ip,
+    }).catch(() => {});
+    res.json({ deleted: true, key });
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to delete backup snapshot',
+    });
+  }
+});
+
 apiRouter.get('/cdn/media/:key', async (req, res) => {
   try {
     const key = sanitizeStorageKey(String(req.params.key || ''));
@@ -2095,6 +2261,11 @@ apiRouter.get('/cdn/media/:key', async (req, res) => {
     const found = await readNodeStorageObject({ storageConfigJson: rawStorageJson, key });
     if (!found) {
       return res.status(404).json({ error: 'Media asset not found.' });
+    }
+    if (found.visibility === 'private' || key.startsWith('kyc-priv-')) {
+      return res.status(403).json({
+        error: 'Private KYC attachments cannot be accessed over public CDN.',
+      });
     }
     res.setHeader('Content-Type', found.contentType);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -2676,6 +2847,17 @@ apiRouter.post('/kyc/submit', requireAuth, async (req: AuthRequest, res) => {
       selfieReference: body.selfieReference ? String(body.selfieReference) : undefined,
     });
 
+    const sanitizedAttachment =
+      body.attachment && typeof body.attachment === 'object' && body.attachment.key
+        ? {
+            key: sanitizeStorageKey(String(body.attachment.key)),
+            driver: String(body.attachment.driver || 'local_disk'),
+            filename: sanitizeStorageKey(String(body.attachment.filename || 'document')),
+            contentType: String(body.attachment.contentType || 'application/octet-stream'),
+            size: Number(body.attachment.size || 0),
+          }
+        : null;
+
     const submission = await createKycSubmission({
       userUid: req.user!.uid,
       merchantId,
@@ -2687,7 +2869,10 @@ apiRouter.post('/kyc/submit', requireAuth, async (req: AuthRequest, res) => {
       submissionMode: dispatchResult.submissionMode,
       status: dispatchResult.status,
       riskScore: dispatchResult.riskScore,
-      checksSummaryJson: JSON.stringify(dispatchResult.checksSummary),
+      checksSummaryJson: JSON.stringify({
+        ...dispatchResult.checksSummary,
+        ...(sanitizedAttachment ? { attachment: sanitizedAttachment } : {}),
+      }),
       webhookPayloadJson: JSON.stringify(dispatchResult.rawResponsePreview),
     });
 
@@ -2702,6 +2887,7 @@ apiRouter.post('/kyc/submit', requireAuth, async (req: AuthRequest, res) => {
         provider,
         documentType,
         submissionMode: dispatchResult.submissionMode,
+        hasAttachment: Boolean(sanitizedAttachment),
       },
       ipAddress: req.ip,
     });
@@ -2710,6 +2896,46 @@ apiRouter.post('/kyc/submit', requireAuth, async (req: AuthRequest, res) => {
   } catch (error: any) {
     res.status(resolveHttpErrorStatus(error)).json({
       error: error?.message || 'KYC submission failed',
+    });
+  }
+});
+
+apiRouter.get('/kyc/:id/attachment', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = await getActorWithCapabilities(req);
+    const kycId = Number(req.params.id);
+    const sub = await getKycSubmissionById(kycId);
+    if (!sub) {
+      return res.status(404).json({ error: 'KYC submission not found.' });
+    }
+    if (!actor.caps.canReviewKyc && sub.userUid !== req.user!.uid) {
+      return res.status(403).json({ error: 'Forbidden: KYC attachment access denied.' });
+    }
+    let attachmentKey = '';
+    try {
+      const checks = JSON.parse(sub.checksSummaryJson || '{}');
+      attachmentKey = checks?.attachment?.key ? sanitizeStorageKey(String(checks.attachment.key)) : '';
+    } catch {
+      attachmentKey = '';
+    }
+    if (!attachmentKey) {
+      return res.status(404).json({ error: 'No attachment linked to this KYC submission.' });
+    }
+    const rawStorageJson = await getRawStorageConfigJson().catch(() => '{}');
+    const found = await readNodeStorageObject({
+      storageConfigJson: rawStorageJson,
+      key: attachmentKey,
+    });
+    if (!found) {
+      return res.status(404).json({ error: 'Attachment file not found in storage.' });
+    }
+    res.setHeader('Content-Type', found.contentType);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', `inline; filename="${sanitizeStorageKey(found.filename)}"`);
+    res.send(found.buffer);
+  } catch (error: any) {
+    res.status(resolveHttpErrorStatus(error)).json({
+      error: error?.message || 'Failed to read KYC attachment',
     });
   }
 });

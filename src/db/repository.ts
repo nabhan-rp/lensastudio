@@ -37,7 +37,10 @@ import {
   sanitizeStorageConfigJsonForClient,
 } from '../lib/encrypted-vault.ts';
 import { normalizeDbDriverSelection } from '../lib/runtime-config.ts';
-import { readLensaConfigFile } from '../server/storage-driver.ts';
+import {
+  readLensaConfigFile,
+  resolveConfiguredDbPreference,
+} from '../server/storage-driver.ts';
 import type {
   AiFeatureConfig,
   AppEnvironmentMode,
@@ -119,6 +122,7 @@ const STORE_PATH = path.join(DATA_DIR, 'lensastudio-store.json');
 
 let memoryStore: FallbackStore | null = null;
 let cachedAppEnvMode: AppEnvironmentMode | null = null;
+let cachedAdminDbEndpointsJson: string | null = null;
 let lastDbDriverActive: 'postgresql' | 'json_fallback' = 'postgresql';
 
 function extractModeFromDbJson(dbEndpointsJson?: string): AppEnvironmentMode | null {
@@ -130,6 +134,22 @@ function extractModeFromDbJson(dbEndpointsJson?: string): AppEnvironmentMode | n
     // ignore malformed json
   }
   return null;
+}
+
+function getEffectiveAdminDbEndpointsJson(): string {
+  if (cachedAdminDbEndpointsJson !== null) return cachedAdminDbEndpointsJson;
+  try {
+    if (fs.existsSync(STORE_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(STORE_PATH, 'utf-8')) as FallbackStore;
+      if (raw?.platformSettings?.dbEndpointsJson) {
+        cachedAdminDbEndpointsJson = raw.platformSettings.dbEndpointsJson;
+        return cachedAdminDbEndpointsJson;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return INITIAL_SEED.platformSettings.dbEndpointsJson;
 }
 
 function getEffectiveAppEnvMode(): AppEnvironmentMode {
@@ -324,17 +344,18 @@ async function withPgOrFallback<T>(
   options: { allowUnlockedProductionReadFallback?: boolean } = {}
 ): Promise<T> {
   const policy = resolveEnvironmentPolicy(getEffectiveAppEnvMode(), lastDbDriverActive);
-  const cfgFile = readLensaConfigFile();
-  const requestedDbDriver = normalizeDbDriverSelection(
-    process.env.DB_DRIVER || cfgFile.database?.driver || 'auto'
-  );
+  const dbPref = resolveConfiguredDbPreference(getEffectiveAdminDbEndpointsJson());
+  const requestedDbDriver = normalizeDbDriverSelection(dbPref.configuredDriver);
 
-  if (requestedDbDriver === 'json_fallback' && policy.allowDbFallback) {
+  if (
+    (requestedDbDriver === 'json_fallback' || requestedDbDriver === 'edge_memory') &&
+    policy.allowDbFallback
+  ) {
     lastDbDriverActive = 'json_fallback';
     return fallbackFn(loadFallbackStore(policy.autoSeedDemoData));
   }
 
-  if (Date.now() < pgUnavailableUntil && policy.allowDbFallback) {
+  if (Date.now() < pgUnavailableUntil && policy.allowDbFallback && dbPref.source !== 'admin_ui') {
     lastDbDriverActive = 'json_fallback';
     return fallbackFn(loadFallbackStore(policy.autoSeedDemoData));
   }
@@ -1889,6 +1910,10 @@ export async function updatePlatformSettings(
     updatedBy: string;
   }>
 ) {
+  if (typeof updates.dbEndpointsJson === 'string') {
+    cachedAdminDbEndpointsJson = updates.dbEndpointsJson;
+    pgUnavailableUntil = 0;
+  }
   return withPgOrFallback(
     async () => {
       const rows = await db.select().from(platformSettings).limit(1);
@@ -2630,6 +2655,25 @@ export async function listKycSubmissions() {
       }));
     },
     (store) => store.kycSubmissions
+  );
+}
+
+export async function getKycSubmissionById(id: number) {
+  return withPgOrFallback(
+    async () => {
+      const [row] = await db
+        .select()
+        .from(kycSubmissions)
+        .where(eq(kycSubmissions.id, id))
+        .limit(1);
+      if (!row) return null;
+      return {
+        ...row,
+        createdAt: toIso(row.createdAt),
+        updatedAt: toIso(row.updatedAt),
+      };
+    },
+    (store) => store.kycSubmissions.find((k) => k.id === id) || null
   );
 }
 

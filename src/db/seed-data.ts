@@ -473,8 +473,7 @@ export const INITIAL_SEED = {
       },
     }),
     dbEndpointsJson: JSON.stringify({
-      appEnvMode: 'demo',
-      activeDriver: 'cloudsql_postgresql',
+      activeDriver: 'auto',
       primaryHost: '/app/cloudsql/...:asia-southeast1:ai-studio-3b1b862e',
       readReplicaUrl: '',
       serverlessTarget: 'vercel_node_edge',

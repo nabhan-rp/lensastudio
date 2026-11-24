@@ -39,7 +39,9 @@ Configure storage driver precedence across **Admin UI -> Infrastructure / Drive 
 3. **Confined Local Disk (`local_disk`)**: Self-hosted Node filesystem storage inside `data/uploads/` (guarded with `path.resolve` + trailing separator confinement to block path traversal).
 4. **Google Drive CDN Vault (`google_drive`)**: Stores media assets on an isolated Google Drive account.
 
-All R2, S3/MinIO, and Local Disk uploads are served through `/api/cdn/media/:key` with immutable Edge caching.
+All public R2, S3/MinIO, and Local Disk uploads are served through `/api/cdn/media/:key` with immutable Edge caching. Private e-KYC attachments (`scope: "kyc_attachment"`, `visibility: "private"`) are stored with `kyc-priv-` prefix, blocked (`HTTP 403`) from `/api/cdn/media/:key`, and served solely via RBAC-checked `/api/storage/private/:key` and `/api/kyc/:id/attachment`.
+
+Multi-driver AES-256-GCM encrypted backup snapshots (`BACKUP_ENCRYPTION_KEY` / `DRIVE_VAULT_SECRET`) are managed via `/api/storage/backups` across Cloudflare R2 (`backups/`), S3/MinIO (`backups/`), and confined Local Disk (`data/backups/*.lsbk.json`).
 
 ---
 

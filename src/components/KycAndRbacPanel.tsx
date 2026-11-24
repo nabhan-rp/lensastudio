@@ -19,16 +19,52 @@ import {
 } from '../lib/rbac.ts';
 import { getFirebaseIdToken } from '../lib/firebase.ts';
 import { safeParseJsonResponse } from '../lib/safe-json.ts';
+import type { StorageObjectRecord } from '../lib/runtime-config.ts';
 import {
   Check,
+  Download,
+  Eye,
+  FileText,
   Fingerprint,
   Lock,
   MessageSquare,
   Shield,
+  Upload,
   UserCheck,
   Webhook,
   X,
 } from 'lucide-react';
+
+interface KycAttachmentSummary {
+  key: string;
+  driver: string;
+  filename: string;
+  contentType: string;
+  size: number;
+  url?: string;
+}
+
+function readKycFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read KYC document file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function parseKycAttachment(rawJson?: string): KycAttachmentSummary | null {
+  if (!rawJson) return null;
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (parsed?.attachment && typeof parsed.attachment.key === 'string') {
+      return parsed.attachment as KycAttachmentSummary;
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return null;
+}
 
 interface KycProviderMeta {
   id: KycProviderId;
@@ -87,7 +123,23 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
   const [kycIdNumber, setKycIdNumber] = React.useState('');
   const [kycDob, setKycDob] = React.useState('1995-05-15');
   const [kycMerchantId, setKycMerchantId] = React.useState<string>('');
+  const [kycAttachmentFile, setKycAttachmentFile] = React.useState<File | null>(null);
+  const kycFileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [submittingKyc, setSubmittingKyc] = React.useState(false);
+  const [loadingAttachmentId, setLoadingAttachmentId] = React.useState<number | null>(null);
+  const [attachmentPreview, setAttachmentPreview] = React.useState<{
+    filename: string;
+    contentType: string;
+    url: string;
+  } | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (attachmentPreview?.url) {
+        URL.revokeObjectURL(attachmentPreview.url);
+      }
+    };
+  }, [attachmentPreview]);
 
   const caps = getRoleCapabilities(user?.role || 'public', user?.staffDepartment || '');
 
@@ -180,6 +232,47 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
     setSubmittingKyc(true);
     try {
       const token = await requireToken();
+      let uploadedAttachment: KycAttachmentSummary | undefined;
+
+      if (kycAttachmentFile) {
+        if (kycAttachmentFile.size > 10 * 1024 * 1024) {
+          throw new Error(
+            language === 'id'
+              ? 'Ukuran file dokumen e-KYC maksimal 10 MB.'
+              : 'e-KYC document attachment must be 10 MB or smaller.'
+          );
+        }
+        const contentBase64 = await readKycFileAsBase64(kycAttachmentFile);
+        const uploadRes = await fetch('/api/storage/upload', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            fileName: kycAttachmentFile.name,
+            mimeType: kycAttachmentFile.type || 'application/octet-stream',
+            contentBase64,
+            scope: 'kyc_attachment',
+            visibility: 'private',
+            merchantId: kycMerchantId ? Number(kycMerchantId) : null,
+          }),
+        });
+        const { data: uploadData, errorMessage: uploadErr } = await safeParseJsonResponse<{
+          file?: StorageObjectRecord;
+        }>(uploadRes);
+        if (!uploadRes.ok || !uploadData?.file) {
+          throw new Error(uploadErr || 'Private e-KYC attachment upload failed');
+        }
+        uploadedAttachment = {
+          key: uploadData.file.key,
+          driver: uploadData.file.driver,
+          filename: uploadData.file.filename,
+          contentType: uploadData.file.contentType,
+          size: uploadData.file.size,
+        };
+      }
+
       const res = await fetch('/api/kyc/submit', {
         method: 'POST',
         headers: {
@@ -193,11 +286,14 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
           idNumber: kycIdNumber,
           dateOfBirth: kycDob,
           merchantId: kycMerchantId ? Number(kycMerchantId) : null,
+          attachment: uploadedAttachment,
         }),
       });
       const { data: json, errorMessage } = await safeParseJsonResponse<any>(res);
       if (!res.ok || !json) throw new Error(errorMessage || 'e-KYC submission failed');
       setKycIdNumber('');
+      setKycAttachmentFile(null);
+      if (kycFileInputRef.current) kycFileInputRef.current.value = '';
       onNotifyOk(
         `e-KYC submitted via ${kycProvider.toUpperCase()} · Applicant ID: ${json.submission?.applicantId}`
       );
@@ -206,6 +302,34 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
       onNotifyErr(err.message);
     } finally {
       setSubmittingKyc(false);
+    }
+  };
+
+  const handleViewAttachment = async (sub: KycSubmission, attachment: KycAttachmentSummary) => {
+    setLoadingAttachmentId(sub.id);
+    try {
+      const token = await requireToken();
+      const res = await fetch(`/api/kyc/${sub.id}/attachment`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const { errorMessage } = await safeParseJsonResponse(res);
+        throw new Error(errorMessage || 'Unable to load private KYC attachment');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      setAttachmentPreview((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return {
+          filename: attachment.filename || `kyc-${sub.applicantId}`,
+          contentType: res.headers.get('Content-Type') || attachment.contentType || 'application/octet-stream',
+          url,
+        };
+      });
+    } catch (err: any) {
+      onNotifyErr(err?.message || 'Failed to inspect KYC document');
+    } finally {
+      setLoadingAttachmentId(null);
     }
   };
 
@@ -277,6 +401,61 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
 
   return (
     <div className="space-y-8 text-xs">
+      {attachmentPreview && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-2xl rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
+              <div className="flex items-center gap-2 font-display text-sm font-semibold text-[var(--text-primary)]">
+                <Lock className="w-4 h-4 text-[var(--accent-primary)]" />
+                <span>{attachmentPreview.filename}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <a
+                  href={attachmentPreview.url}
+                  download={attachmentPreview.filename}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] text-xs font-medium"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setAttachmentPreview(null)}
+                  className="p-1.5 rounded-lg border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  aria-label="Close KYC Attachment Preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="max-h-[70vh] overflow-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2 flex items-center justify-center">
+              {attachmentPreview.contentType.startsWith('image/') ? (
+                <img
+                  src={attachmentPreview.url}
+                  alt={attachmentPreview.filename}
+                  className="max-h-[64vh] w-auto object-contain rounded"
+                />
+              ) : attachmentPreview.contentType === 'application/pdf' ? (
+                <iframe
+                  src={attachmentPreview.url}
+                  title={attachmentPreview.filename}
+                  className="w-full h-[60vh] rounded border-0"
+                />
+              ) : (
+                <div className="py-10 text-center space-y-2 text-[var(--text-muted)]">
+                  <FileText className="w-8 h-8 mx-auto opacity-70" />
+                  <p>{attachmentPreview.contentType}</p>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 1. SUPER ADMIN & BUSINESS ADMIN GOVERNANCE (EXTERNAL KYC + BLOG COMMENT POLICIES) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Multi-Platform External KYC Provider Configuration */}
@@ -583,12 +762,38 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
             </select>
           </div>
 
+          <div>
+            <label className="block text-[var(--text-muted)] mb-1">
+              {language === 'id'
+                ? 'Lampiran Dokumen / Foto ID Privat (Opsional · Maks 10MB)'
+                : 'Private ID / Selfie Document Attachment (Optional · Max 10MB)'}
+            </label>
+            <div className="space-y-1.5">
+              <input
+                ref={kycFileInputRef}
+                type="file"
+                accept="image/*,.pdf"
+                onChange={(e) => setKycAttachmentFile(e.target.files?.[0] || null)}
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs file:mr-3 file:rounded file:border-0 file:bg-[var(--bg-subtle)] file:px-2.5 file:py-1 file:text-xs"
+              />
+              {kycAttachmentFile && (
+                <div className="flex items-center gap-1.5 text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                  <Lock className="w-3 h-3 text-emerald-600" />
+                  <span>
+                    {kycAttachmentFile.name} ({Math.max(1, Math.round(kycAttachmentFile.size / 1024))} KB) · Private RBAC Storage
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+
           <button
             type="submit"
             disabled={submittingKyc}
-            className="w-full py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer"
+            className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer disabled:opacity-50"
           >
-            {submittingKyc ? 'Dispatching e-KYC...' : 'Verify Identity Now'}
+            {kycAttachmentFile && <Upload className="w-3.5 h-3.5" />}
+            <span>{submittingKyc ? 'Uploading & Dispatching e-KYC...' : 'Verify Identity Now'}</span>
           </button>
         </form>
 
@@ -613,13 +818,23 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
-                {kycSubmissions.map((sub) => (
+                {kycSubmissions.map((sub) => {
+                  const attachment = parseKycAttachment(sub.checksSummaryJson);
+                  return (
                   <tr key={sub.id}>
                     <td className="px-4 py-3">
                       <div className="font-medium text-[var(--text-primary)]">{sub.fullName}</div>
                       <div className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
                         {sub.applicantId} · {String(sub.documentType || 'ktp').toUpperCase()} {sub.maskedIdNumber}
                       </div>
+                      {attachment && (
+                        <div className="mt-1 inline-flex items-center gap-1 text-[11px] font-mono-tabular text-emerald-700 dark:text-emerald-400">
+                          <Lock className="w-3 h-3" />
+                          <span>
+                            {attachment.filename} ({String(attachment.driver || 'private').toUpperCase()})
+                          </span>
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-mono-tabular">
                       <div>{sub.provider}</div>
@@ -643,6 +858,18 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-1.5">
+                        {attachment && (
+                          <button
+                            type="button"
+                            onClick={() => handleViewAttachment(sub, attachment)}
+                            disabled={loadingAttachmentId === sub.id}
+                            title="View Private KYC Attachment"
+                            className="flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+                          >
+                            <Eye className="w-3 h-3" />
+                            <span>{loadingAttachmentId === sub.id ? '...' : 'View Doc'}</span>
+                          </button>
+                        )}
                         {sub.status !== 'verified' && (
                           <button
                             type="button"
@@ -675,7 +902,8 @@ export const KycAndRbacPanel: React.FC<KycAndRbacPanelProps> = ({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

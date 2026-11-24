@@ -107,13 +107,15 @@ LensaStudio resolves active drivers automatically using deterministic precedence
 | `GET /api/storage/files` | Bearer | Lists uploaded objects from D1 `storage_objects` / R2 bucket / S3 prefix / Local Disk `.meta.json`. |
 | `POST /api/storage/upload` | Bearer | Uploads asset (`fileName`, `mimeType`, `contentBase64`, optional `driver`, `merchantId`, `bookingId`) up to 15 MB. |
 | `DELETE /api/storage/files/:key` | Admin | Deletes object from active storage backend, removes D1 index, and purges Cloudflare Edge Cache. |
-| `GET /api/cdn/media/:key` | Public | Streams media bytes with `Cache-Control: public, max-age=31536000, immutable` backed by `caches.default` on Edge. |
+| `GET /api/cdn/media/:key` | Public | Streams public media bytes with `Cache-Control: public, max-age=31536000, immutable` backed by `caches.default` on Edge (blocks `kyc-priv-` / private files with `403`). |
+| `GET /api/storage/private/:key` / `/api/kyc/:id/attachment` | Owner or KYC Reviewer | Serves private e-KYC documents (`visibility: "private"`) after verifying Bearer token + ownership or `canReviewKyc`. |
+| `GET/POST /api/storage/backups` & `/:key/download\|restore` | Admin | Lists, creates, decrypts, restores, and deletes AES-256-GCM encrypted DB snapshots (`BACKUP_ENCRYPTION_KEY`) across R2, S3/MinIO, and `data/backups`. |
 
 ---
 
 ## 4. Security & Isolation Guarantees
 
-- **Strict Path Confinement on Local Disk**: All self-hosted `local_disk` writes and reads sanitize keys via `sanitizeStorageKey()` and enforce canonical `path.resolve()` + trailing `path.sep` prefix verification inside `LOCAL_STORAGE_DIR` to prevent path traversal.
+- **Strict Path Confinement on Local Disk**: All self-hosted `local_disk` media (`data/uploads`) and encrypted backup writes/reads (`data/backups`) sanitize keys via `sanitizeStorageKey()` and enforce canonical `path.resolve()` + trailing `path.sep` prefix verification to prevent path traversal.
 - **RS256 JWT Cryptographic Verification on Edge**: In `staging` and `production` on Cloudflare Workers, demo tokens (`demo_v1.*`) are strictly blocked (`403`), and Google SSO tokens are verified cryptographically against Google's JWK public keys via WebCrypto `RSASSA-PKCS1-v1_5`.
 - **Parameterized D1 Queries**: All Cloudflare D1 operations strictly use `.prepare(...).bind(...)` placeholders inside atomic `db.batch()` transactions.
-- **No Secret Leakage**: `SQL_*`, `S3_SECRET_ACCESS_KEY`, `DRIVE_VAULT_SECRET`, and `GEMINI_API_KEY` are never serialized to client bundles or `/api/system/capabilities`.
+- **No Secret Leakage**: `SQL_*`, `S3_SECRET_ACCESS_KEY`, `DRIVE_VAULT_SECRET`, `BACKUP_ENCRYPTION_KEY`, and `GEMINI_API_KEY` are never serialized to client bundles or `/api/system/capabilities`.

@@ -21,7 +21,7 @@ import {
   signInWithGoogleForCdnOnly,
 } from '../lib/firebase.ts';
 import { safeParseJsonResponse } from '../lib/safe-json.ts';
-import type { StorageObjectRecord } from '../lib/runtime-config.ts';
+import type { BackupSnapshotMeta, StorageObjectRecord } from '../lib/runtime-config.ts';
 import {
   Check,
   CloudUpload,
@@ -37,6 +37,7 @@ import {
   Lock,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Trash2,
   Unlink,
 } from 'lucide-react';
@@ -166,6 +167,7 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
 
   const [hybridStatus, setHybridStatus] = React.useState<{
     activeDriver: string;
+    backupDriver?: string;
     availableDrivers: string[];
     bindings?: Record<string, boolean>;
   } | null>(null);
@@ -175,8 +177,14 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
   const [uploadingHybrid, setUploadingHybrid] = React.useState(false);
   const [loadingHybrid, setLoadingHybrid] = React.useState(false);
 
+  const [multiBackups, setMultiBackups] = React.useState<BackupSnapshotMeta[]>([]);
+  const [multiBackupDriver, setMultiBackupDriver] = React.useState<string>('auto');
+  const [creatingMultiBackup, setCreatingMultiBackup] = React.useState(false);
+  const [loadingMultiBackups, setLoadingMultiBackups] = React.useState(false);
+
   const loadHybridStorage = React.useCallback(async () => {
     setLoadingHybrid(true);
+    if (mode === 'admin') setLoadingMultiBackups(true);
     try {
       const statusRes = await fetch('/api/storage/status');
       const { data: statusData } = await safeParseJsonResponse<any>(statusRes);
@@ -194,17 +202,165 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
         if (filesRes.ok && filesData?.files) {
           setHybridFiles(filesData.files);
         }
+        if (mode === 'admin') {
+          const backupsRes = await fetch('/api/storage/backups', {
+            headers: { Authorization: `Bearer ${idToken}` },
+          });
+          const { data: backupsData } = await safeParseJsonResponse<{
+            snapshots?: BackupSnapshotMeta[];
+          }>(backupsRes);
+          if (backupsRes.ok && Array.isArray(backupsData?.snapshots)) {
+            setMultiBackups(backupsData.snapshots);
+          }
+        }
       }
     } catch {
       // non-fatal
     } finally {
       setLoadingHybrid(false);
+      if (mode === 'admin') setLoadingMultiBackups(false);
     }
-  }, []);
+  }, [mode]);
 
   React.useEffect(() => {
     loadHybridStorage();
   }, [loadHybridStorage]);
+
+  const handleCreateMultiBackup = async () => {
+    setCreatingMultiBackup(true);
+    try {
+      const idToken = await getFirebaseIdToken();
+      if (!idToken) {
+        throw new Error(
+          language === 'id' ? 'Silakan login terlebih dahulu.' : 'Sign-in required.'
+        );
+      }
+      const res = await fetch('/api/storage/backups', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ driver: multiBackupDriver }),
+      });
+      const { data, errorMessage } = await safeParseJsonResponse<{ snapshot?: BackupSnapshotMeta }>(
+        res
+      );
+      if (!res.ok || !data?.snapshot) {
+        throw new Error(errorMessage || 'Encrypted backup snapshot failed');
+      }
+      onNotifyOk(
+        language === 'id'
+          ? `Snapshot backup terenkripsi "${data.snapshot.filename}" berhasil disimpan ke ${data.snapshot.driver.toUpperCase()}.`
+          : `Encrypted backup "${data.snapshot.filename}" saved to ${data.snapshot.driver.toUpperCase()}.`
+      );
+      await loadHybridStorage();
+    } catch (err: any) {
+      onNotifyErr(err?.message || 'Backup snapshot failed');
+    } finally {
+      setCreatingMultiBackup(false);
+    }
+  };
+
+  const handleDownloadMultiBackup = async (snap: BackupSnapshotMeta) => {
+    try {
+      const idToken = await getFirebaseIdToken();
+      if (!idToken) throw new Error('Sign-in required.');
+      const res = await fetch(
+        `/api/storage/backups/${encodeURIComponent(snap.key)}/download?driver=${encodeURIComponent(snap.driver)}`,
+        { headers: { Authorization: `Bearer ${idToken}` } }
+      );
+      if (!res.ok) {
+        const { errorMessage } = await safeParseJsonResponse(res);
+        throw new Error(errorMessage || 'Failed to decrypt backup snapshot');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = snap.filename.replace(/\.lsbk\.json$/i, '.json');
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onNotifyOk(
+        language === 'id'
+          ? `Snapshot "${snap.filename}" didekripsi & diunduh.`
+          : `Decrypted & downloaded "${snap.filename}".`
+      );
+    } catch (err: any) {
+      onNotifyErr(err?.message || 'Download failed');
+    }
+  };
+
+  const handleRestoreMultiBackup = (snap: BackupSnapshotMeta) => {
+    setPendingConfirm({
+      title:
+        language === 'id'
+          ? 'Pulihkan Snapshot Backup Terenkripsi?'
+          : 'Restore Encrypted Multi-Driver Backup?',
+      description:
+        language === 'id'
+          ? `Snapshot "${snap.filename}" dari ${snap.driver.toUpperCase()} akan didekripsi dan dipulihkan ke database aktif.`
+          : `Snapshot "${snap.filename}" from ${snap.driver.toUpperCase()} will be decrypted and restored into the active database.`,
+      confirmLabel: language === 'id' ? 'Ya, Pulihkan Snapshot' : 'Confirm Restore',
+      danger: true,
+      run: async () => {
+        const idToken = await getFirebaseIdToken();
+        if (!idToken) throw new Error('Sign-in required.');
+        const res = await fetch(
+          `/api/storage/backups/${encodeURIComponent(snap.key)}/restore`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ driver: snap.driver }),
+          }
+        );
+        const { errorMessage } = await safeParseJsonResponse(res);
+        if (!res.ok) throw new Error(errorMessage || 'Restore failed');
+        await onRefreshData();
+        onNotifyOk(
+          language === 'id'
+            ? `Database berhasil dipulihkan dari "${snap.filename}" (${snap.driver.toUpperCase()}).`
+            : `Database restored from "${snap.filename}" (${snap.driver.toUpperCase()}).`
+        );
+      },
+    });
+  };
+
+  const handleDeleteMultiBackup = (snap: BackupSnapshotMeta) => {
+    setPendingConfirm({
+      title: language === 'id' ? 'Hapus Snapshot Backup?' : 'Delete Backup Snapshot?',
+      description:
+        language === 'id'
+          ? `Hapus permanen snapshot "${snap.filename}" dari ${snap.driver.toUpperCase()}?`
+          : `Permanently delete snapshot "${snap.filename}" from ${snap.driver.toUpperCase()}?`,
+      confirmLabel: language === 'id' ? 'Hapus Permanen' : 'Delete Snapshot',
+      danger: true,
+      run: async () => {
+        const idToken = await getFirebaseIdToken();
+        if (!idToken) throw new Error('Sign-in required.');
+        const res = await fetch(
+          `/api/storage/backups/${encodeURIComponent(snap.key)}?driver=${encodeURIComponent(snap.driver)}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${idToken}` },
+          }
+        );
+        const { errorMessage } = await safeParseJsonResponse(res);
+        if (!res.ok) throw new Error(errorMessage || 'Delete failed');
+        onNotifyOk(
+          language === 'id'
+            ? `Snapshot "${snap.filename}" dihapus.`
+            : `Snapshot "${snap.filename}" deleted.`
+        );
+        await loadHybridStorage();
+      },
+    });
+  };
 
   const handleHybridUpload = async () => {
     if (!hybridSelectedFile) return;
@@ -1024,6 +1180,151 @@ export const DriveBackupAndCdnPanel: React.FC<DriveBackupAndCdnPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* ==================== MULTI-DRIVER ENCRYPTED BACKUP SNAPSHOTS (R2 / S3 / MINIO / LOCAL DISK) ==================== */}
+      {mode === 'admin' && (
+        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-hairline)] pb-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 font-display text-sm font-semibold text-[var(--text-primary)]">
+                <ShieldCheck className="w-4 h-4 text-[var(--accent-primary)]" />
+                <span>
+                  {isId
+                    ? 'Multi-Driver Encrypted Backup Snapshots (R2 / S3 / MinIO / Disk Lokal)'
+                    : 'Multi-Driver Encrypted Backup Snapshots (R2 / S3 / MinIO / Local Disk)'}
+                </span>
+              </div>
+              <p className="text-[var(--text-muted)]">
+                {isId
+                  ? 'Ekspor & pulihkan snapshot JSON terenkripsi AES-256-GCM ke Cloudflare R2 (`backups/`), S3/MinIO, atau Disk Lokal (`data/backups`) tanpa bergantung pada OAuth Google Drive.'
+                  : 'Create, decrypt-download, and restore AES-256-GCM encrypted JSON snapshots directly on Cloudflare R2 (`backups/`), S3/MinIO, or Local Disk (`data/backups`) without Google Drive OAuth.'}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 font-mono-tabular">
+              <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 font-semibold uppercase">
+                BACKUP: {hybridStatus?.backupDriver || 'auto'}
+              </span>
+              <button
+                type="button"
+                onClick={loadHybridStorage}
+                disabled={loadingMultiBackups}
+                className="p-2 rounded-lg border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                title="Refresh Multi-Driver Snapshots"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingMultiBackups ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-7">
+              <label className="block text-[var(--text-muted)] mb-1">
+                {isId ? 'Target Driver Penyimpanan Snapshot' : 'Snapshot Storage Target'}
+              </label>
+              <select
+                value={multiBackupDriver}
+                onChange={(e) => setMultiBackupDriver(e.target.value)}
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2"
+              >
+                <option value="auto">
+                  Auto ({hybridStatus?.backupDriver === 'google_drive_backup' ? 'Runtime Default / R2 / Local' : hybridStatus?.backupDriver || 'Runtime Default'})
+                </option>
+                <option value="cloudflare_r2">Cloudflare R2 (backups/ prefix)</option>
+                <option value="s3_minio">AWS S3 / MinIO (backups/ prefix)</option>
+                <option value="local_disk">Local Disk (data/backups)</option>
+              </select>
+            </div>
+            <div className="md:col-span-5">
+              <button
+                type="button"
+                onClick={handleCreateMultiBackup}
+                disabled={creatingMultiBackup}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-foreground)] font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>
+                  {creatingMultiBackup
+                    ? 'Encrypting Snapshot...'
+                    : isId
+                      ? 'Buat Snapshot Terenkripsi Sekarang'
+                      : 'Create Encrypted Backup Snapshot'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto border border-[var(--border-hairline)] rounded-lg">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[var(--bg-subtle)] text-[var(--text-muted)] border-b border-[var(--border-hairline)]">
+                <tr>
+                  <th className="px-3 py-2">Encrypted Snapshot</th>
+                  <th className="px-3 py-2">Driver</th>
+                  <th className="px-3 py-2 text-right">Size</th>
+                  <th className="px-3 py-2 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {multiBackups.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-3 py-4 text-center text-[var(--text-muted)]">
+                      {isId
+                        ? 'Belum ada snapshot terenkripsi di R2, S3/MinIO, atau Disk Lokal.'
+                        : 'No encrypted snapshots stored yet in R2, S3/MinIO, or Local Disk.'}
+                    </td>
+                  </tr>
+                ) : (
+                  multiBackups.map((snap) => (
+                    <tr key={`${snap.driver}:${snap.key}`}>
+                      <td className="px-3 py-2">
+                        <div className="font-mono-tabular font-medium text-[var(--text-primary)]">
+                          {snap.filename}
+                        </div>
+                        <div className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                          AES-256-GCM · {new Date(snap.createdAt).toLocaleString()}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 font-mono-tabular uppercase text-[11px]">
+                        {snap.driver}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono-tabular">
+                        {formatBytes(snap.size)}
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadMultiBackup(snap)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                          >
+                            <Download className="w-3 h-3" />
+                            <span>JSON</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRestoreMultiBackup(snap)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Restore</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteMultiBackup(snap)}
+                            className="p-1 text-red-600 hover:bg-red-500/10 rounded cursor-pointer"
+                            title="Delete backup snapshot"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {!workspaceReady && renderGoogleSignInPrompt()}
 

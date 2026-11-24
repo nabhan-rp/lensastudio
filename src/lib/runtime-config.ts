@@ -31,6 +31,19 @@ export type ActiveStorageEngine =
   | 'google_drive'
   | 'local_disk';
 
+export type BackupDriverType =
+  | 'auto'
+  | 'google_drive_backup'
+  | 'cloudflare_r2'
+  | 's3_minio'
+  | 'local_disk';
+
+export type ActiveBackupEngine =
+  | 'google_drive_backup'
+  | 'cloudflare_r2'
+  | 's3_minio'
+  | 'local_disk';
+
 export type ConfigSourceType = 'env' | 'config_file' | 'admin_ui' | 'default';
 
 export interface LensaConfigFileShape {
@@ -63,8 +76,20 @@ export interface StorageObjectRecord {
   merchantId?: number | null;
   bookingId?: number | null;
   visibility?: 'public' | 'private';
+  scope?: 'media' | 'kyc_attachment';
   uploadedBy?: string;
   createdAt: string;
+}
+
+export interface BackupSnapshotMeta {
+  key: string;
+  driver: ActiveBackupEngine;
+  filename: string;
+  size: number;
+  encrypted: boolean;
+  createdBy: string;
+  createdAt: string;
+  counts?: Record<string, number>;
 }
 
 export interface SystemCapabilities {
@@ -128,6 +153,23 @@ export function normalizeStorageDriverSelection(raw?: string | null): StorageDri
   }
   if (val === 'google_drive' || val === 'google_drive_cdn' || val === 'drive') {
     return 'google_drive';
+  }
+  if (val === 'local_disk' || val === 'local' || val === 'disk' || val === 'filesystem') {
+    return 'local_disk';
+  }
+  return 'auto';
+}
+
+export function normalizeBackupDriverSelection(raw?: string | null): BackupDriverType {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'google_drive_backup' || val === 'google_drive' || val === 'drive') {
+    return 'google_drive_backup';
+  }
+  if (val === 'cloudflare_r2' || val === 'r2') {
+    return 'cloudflare_r2';
+  }
+  if (val === 's3_minio' || val === 'aws_s3' || val === 's3' || val === 'minio') {
+    return 's3_minio';
   }
   if (val === 'local_disk' || val === 'local' || val === 'disk' || val === 'filesystem') {
     return 'local_disk';
