@@ -371,7 +371,15 @@ async function assertCapability(
 
 apiRouter.get('/health', async (_req, res) => {
   try {
-    const policy = await getActiveEnvironmentPolicy();
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const policy = await Promise.race([
+      getActiveEnvironmentPolicy(),
+      new Promise<never>((_resolve, reject) => {
+        timeoutId = setTimeout(() => reject(new Error('Health policy lookup timeout')), 1500);
+      }),
+    ]).finally(() => {
+      if (timeoutId) clearTimeout(timeoutId);
+    });
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),

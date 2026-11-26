@@ -38,9 +38,17 @@ async function getCachedSeoBootstrap(requestedHost: string, previewDomainQuery: 
   if (hit && hit.expiresAt > now) {
     return hit.data;
   }
-  const data = await getBootstrapData({
-    requestedHost,
-    previewDomainQuery,
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const data = await Promise.race([
+    getBootstrapData({
+      requestedHost,
+      previewDomainQuery,
+    }),
+    new Promise<never>((_resolve, reject) => {
+      timeoutId = setTimeout(() => reject(new Error('SEO bootstrap timeout')), 1500);
+    }),
+  ]).finally(() => {
+    if (timeoutId) clearTimeout(timeoutId);
   });
   if (seoBootstrapCache.size > 100) {
     seoBootstrapCache.clear();
