@@ -1,0 +1,18 @@
+{
+  "key": "lensastudio-backup-2026-11-26T07-46-14-873Z.lsbk.json",
+  "driver": "local_disk",
+  "filename": "lensastudio-backup-2026-11-26T07-46-14-873Z.lsbk.json",
+  "size": 26515,
+  "encrypted": true,
+  "createdBy": "superadmin.demo@lensastudio.id",
+  "createdAt": "2026-11-26T07:46:14.874Z",
+  "counts": {
+    "merchants": 3,
+    "packages": 5,
+    "portfolioItems": 5,
+    "bookings": 5,
+    "payments": 5,
+    "reviews": 2,
+    "notificationsLog": 7
+  }
+}

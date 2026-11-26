@@ -1508,8 +1508,8 @@ apiRouter.post('/ai/chat', async (req, res) => {
     });
     res.json(result);
   } catch (error: any) {
-    console.error('AI chat error:', error);
-    const status = error?.status === 429 ? 429 : error?.status === 403 ? 403 : 500;
+    const status = error?.status === 503 ? 503 : error?.status === 429 ? 429 : error?.status === 403 ? 403 : 500;
+    if (status === 500) console.error('AI chat error:', error);
     res.status(status).json({
       error:
         error?.message ||
@@ -1539,8 +1539,9 @@ apiRouter.post('/ai/venue-search', async (req, res) => {
     });
     res.json(result);
   } catch (error: any) {
-    console.error('Maps grounding error:', error);
-    res.status(500).json({ error: error?.message || 'Venue search failed' });
+    const status = error?.status === 503 ? 503 : error?.status === 429 ? 429 : error?.status === 403 ? 403 : 500;
+    if (status === 500) console.error('Maps grounding error:', error);
+    res.status(status).json({ error: error?.message || 'Venue search failed' });
   }
 });
 
@@ -1565,13 +1566,16 @@ apiRouter.post('/ai/moodboard', async (req, res) => {
     const result = await generateMoodboardImage({ prompt, aspectRatio, highQuality });
     res.json(result);
   } catch (error: any) {
-    console.error('Moodboard generation error:', error);
     const msg = error?.message || 'Image generation failed';
-    const status = msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('billing')
-      ? 403
-      : msg.includes('429')
-        ? 429
-        : 500;
+    const status =
+      error?.status === 503
+        ? 503
+        : msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('billing')
+          ? 403
+          : msg.includes('429')
+            ? 429
+            : 500;
+    if (status === 500) console.error('Moodboard generation error:', error);
     res.status(status).json({
       error:
         status === 403 || status === 429
@@ -1615,8 +1619,9 @@ apiRouter.post('/ai/gemma-faq', async (req, res) => {
 
     res.json(result);
   } catch (error: any) {
-    console.error('Gemma 4 FAQ error:', error);
-    res.status(500).json({ error: error?.message || 'Gemma 4 FAQ Assistant failed' });
+    const status = error?.status === 503 ? 503 : error?.status === 429 ? 429 : error?.status === 403 ? 403 : 500;
+    if (status === 500) console.error('Gemma 4 FAQ error:', error);
+    res.status(status).json({ error: error?.message || 'Gemma 4 FAQ Assistant failed' });
   }
 });
 

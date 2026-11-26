@@ -460,7 +460,7 @@
     "dbEndpointsJson": "{\"activeDriver\":\"cloudsql_postgresql\",\"primaryHost\":\"/app/cloudsql/...:asia-southeast1:ai-studio-3b1b862e\",\"readReplicaUrl\":\"\",\"serverlessTarget\":\"vercel_node_edge\",\"vercelCompatible\":true,\"netlifyCompatible\":true,\"cloudflareCompatible\":true,\"awsLambdaCompatible\":true,\"appEnvMode\":\"demo\"}",
     "kycConfigJson": "{\"defaultProvider\":\"verihubs\",\"requireMerchantKyc\":true,\"tenantOverrides\":{\"2\":\"sumsub\",\"3\":\"vida\"},\"webhookBasePath\":\"/api/webhooks/kyc\"}",
     "blogConfigJson": "{\"defaultCommentPolicy\":\"instant_publish\",\"tenantOverrides\":{\"2\":\"approval_required\"},\"allowGuestRead\":true}",
-    "paymentConfigJson": "{\"activeProvider\":\"midtrans\",\"autoPollEnabled\":true,\"pollIntervalSeconds\":5,\"pollWindowMinutes\":30,\"midtrans\":{\"isSandbox\":true,\"merchantId\":\"G812345678\",\"clientKey\":\"\",\"serverKey\":\"\"},\"xendit\":{\"isSandbox\":true,\"secretKey\":\"\",\"webhookCallbackToken\":\"\"},\"gobiz\":{\"apiBaseUrl\":\"https://api.gobiz.co.id/journals/search\",\"merchantId\":\"\",\"outletId\":\"\",\"bearerToken\":\"\",\"sessionCookie\":\"\",\"useUniqueAmountCode\":true,\"webhookSecret\":\"lensa-gobiz-secret\"},\"paymentReminders\":{\"enabled\":true,\"checkIntervalMinutes\":60,\"lastRunAt\":\"2026-11-24T07:14:15.406Z\",\"lastRunSentCount\":0,\"merchantRules\":{\"1\":{\"enabled\":true,\"remindAfterDays\":2,\"channels\":{\"whatsapp\":true,\"email\":true},\"cooldownHours\":24},\"2\":{\"enabled\":true,\"remindAfterDays\":2,\"channels\":{\"whatsapp\":true,\"email\":true},\"cooldownHours\":24},\"3\":{\"enabled\":true,\"remindAfterDays\":2,\"channels\":{\"whatsapp\":true,\"email\":true},\"cooldownHours\":24}}}}",
+    "paymentConfigJson": "{\"activeProvider\":\"midtrans\",\"autoPollEnabled\":true,\"pollIntervalSeconds\":5,\"pollWindowMinutes\":30,\"midtrans\":{\"isSandbox\":true,\"merchantId\":\"G812345678\",\"clientKey\":\"\",\"serverKey\":\"\"},\"xendit\":{\"isSandbox\":true,\"secretKey\":\"\",\"webhookCallbackToken\":\"\"},\"gobiz\":{\"apiBaseUrl\":\"https://api.gobiz.co.id/journals/search\",\"merchantId\":\"\",\"outletId\":\"\",\"bearerToken\":\"\",\"sessionCookie\":\"\",\"useUniqueAmountCode\":true,\"webhookSecret\":\"lensa-gobiz-secret\"},\"paymentReminders\":{\"enabled\":true,\"checkIntervalMinutes\":60,\"lastRunAt\":\"2026-11-26T07:44:06.174Z\",\"lastRunSentCount\":0,\"merchantRules\":{\"1\":{\"enabled\":true,\"remindAfterDays\":2,\"channels\":{\"whatsapp\":true,\"email\":true},\"cooldownHours\":24},\"2\":{\"enabled\":true,\"remindAfterDays\":2,\"channels\":{\"whatsapp\":true,\"email\":true},\"cooldownHours\":24},\"3\":{\"enabled\":true,\"remindAfterDays\":2,\"channels\":{\"whatsapp\":true,\"email\":true},\"cooldownHours\":24}}}}",
     "aiConfigJson": "{\"globalAiEnabled\":true,\"conciergeEnabled\":true,\"moodboardEnabled\":true,\"gemmaFaqBotEnabled\":true,\"venueAiEnabled\":true,\"tenantOverrides\":{}}",
     "analyticsConfigJson": "{\"enabled\":false,\"ga4MeasurementId\":\"\",\"gtmContainerId\":\"\",\"metaPixelId\":\"\",\"plausibleDomain\":\"\",\"plausibleScriptUrl\":\"https://plausible.io/js/script.js\",\"umamiWebsiteId\":\"\",\"umamiScriptUrl\":\"https://cloud.umami.is/script.js\"}",
     "apiKeysJson": "[{\"id\":\"key_073373c6cf03\",\"label\":\"Smoke Key\",\"prefix\":\"lns_live_1618c…\",\"keyHash\":\"\",\"scopes\":[\"read:studios\",\"read:packages\",\"read:portfolio\",\"read:blog\"],\"createdBy\":\"superadmin.demo@lensastudio.id\",\"createdAt\":\"2026-11-21T14:53:32.699Z\",\"lastUsedAt\":\"2026-11-21T14:53:32.931Z\",\"revoked\":true}]",
@@ -468,6 +468,66 @@
     "updatedBy": "worker:scheduler"
   },
   "auditLogs": [
+    {
+      "id": 56,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "admin",
+      "action": "ACCOUNTING_BULK_MIGRATION_EXPORT",
+      "resourceType": "accounting_zip",
+      "resourceId": "lensastudio-accounting-migration-all-flat.zip",
+      "metadataJson": "{\"bookings\":2,\"payments\":2,\"invoices\":2,\"merchantsIncluded\":1}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-26T07:44:24.227Z"
+    },
+    {
+      "id": 55,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "super_admin",
+      "action": "DEMO_DUMMY_ACCOUNT_LOGIN",
+      "resourceType": "auth_simulator",
+      "resourceId": "demo_super_admin",
+      "metadataJson": "{\"envMode\":\"demo\",\"role\":\"super_admin\"}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-26T07:44:24.128Z"
+    },
+    {
+      "id": 54,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "admin",
+      "action": "ACCOUNTING_BULK_MIGRATION_EXPORT",
+      "resourceType": "accounting_zip",
+      "resourceId": "lensastudio-accounting-migration-all-flat.zip",
+      "metadataJson": "{\"bookings\":2,\"payments\":2,\"invoices\":2,\"merchantsIncluded\":1}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-26T07:44:23.983Z"
+    },
+    {
+      "id": 53,
+      "actorUid": "demo-sim-superadmin",
+      "actorEmail": "superadmin.demo@lensastudio.id",
+      "actorRole": "super_admin",
+      "action": "DEMO_DUMMY_ACCOUNT_LOGIN",
+      "resourceType": "auth_simulator",
+      "resourceId": "demo_super_admin",
+      "metadataJson": "{\"envMode\":\"demo\",\"role\":\"super_admin\"}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-26T07:44:23.864Z"
+    },
+    {
+      "id": 52,
+      "actorUid": "worker-scheduler",
+      "actorEmail": "reminders@worker.lensastudio.id",
+      "actorRole": "system",
+      "action": "PAYMENT_REMINDER_SWEEP",
+      "resourceType": "payment_reminder_worker",
+      "resourceId": "scheduler",
+      "metadataJson": "{\"pendingChecked\":1,\"sentCount\":0,\"forcePending\":false}",
+      "ipAddress": "127.0.0.1",
+      "createdAt": "2026-11-26T07:44:06.178Z"
+    },
     {
       "id": 51,
       "actorUid": "worker-scheduler",

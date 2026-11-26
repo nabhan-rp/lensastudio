@@ -1,6 +1,7 @@
 import React from 'react';
 import { AppLanguage, CdnVaultPublicStatus } from '../types/platform.ts';
 import { getFirebaseIdToken } from '../lib/firebase.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
 import { Activity, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 
 interface SecurityCheckItem {
@@ -46,8 +47,8 @@ export const DeveloperDiagnosticsPanel: React.FC<{ language: AppLanguage }> = ({
       const res = await fetch('/api/dev/diagnostics', {
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load diagnostics');
+      const { data, errorMessage } = await safeParseJsonResponse<DiagnosticsPayload>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Failed to load diagnostics');
       setDiag(data);
     } catch (err: any) {
       setError(err.message);

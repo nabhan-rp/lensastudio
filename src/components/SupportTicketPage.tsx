@@ -10,6 +10,7 @@ import {
 } from '../types/platform.ts';
 import { getFirebaseIdToken } from '../lib/firebase.ts';
 import { formatRoleBadge } from '../lib/rbac.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
 import { Clock, MessageSquare, Plus, Search, Send, TicketCheck } from 'lucide-react';
 
 interface SupportTicketPageProps {
@@ -89,8 +90,8 @@ export const SupportTicketPage: React.FC<SupportTicketPageProps> = ({
         ? `/api/tickets?ticketCode=${encodeURIComponent(ticketCodeFilter.trim())}`
         : '/api/tickets';
       const res = await fetch(url, { headers });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load tickets');
+      const { data, errorMessage } = await safeParseJsonResponse<{ tickets?: SupportTicket[] }>(res);
+      if (!res.ok || !data) throw new Error(errorMessage || 'Failed to load tickets');
       const list: SupportTicket[] = data.tickets || [];
       loadedFromApiRef.current = true;
       setTickets(list);
@@ -128,8 +129,8 @@ export const SupportTicketPage: React.FC<SupportTicketPageProps> = ({
           message,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to submit ticket');
+      const { data, errorMessage } = await safeParseJsonResponse<{ ticket?: SupportTicket }>(res);
+      if (!res.ok || !data?.ticket) throw new Error(errorMessage || 'Failed to submit ticket');
       setSubject('');
       setBookingCode('');
       setMessage('');
@@ -167,8 +168,8 @@ export const SupportTicketPage: React.FC<SupportTicketPageProps> = ({
           message: draft,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Reply failed');
+      const { errorMessage } = await safeParseJsonResponse(res);
+      if (!res.ok) throw new Error(errorMessage || 'Reply failed');
       setReplyDrafts((prev) => ({ ...prev, [ticket.id]: '' }));
       setFeedback(
         isId
@@ -202,8 +203,8 @@ export const SupportTicketPage: React.FC<SupportTicketPageProps> = ({
         },
         body: JSON.stringify({ status }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Status update failed');
+      const { errorMessage } = await safeParseJsonResponse(res);
+      if (!res.ok) throw new Error(errorMessage || 'Status update failed');
       await loadTickets(lookupCode);
       await onRefreshData();
     } catch (err: any) {

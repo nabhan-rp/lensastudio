@@ -1,6 +1,7 @@
 import React from 'react';
 import { AiFeatureConfig, AppLanguage } from '../types/platform.ts';
 import { TRANSLATIONS } from '../i18n/translations.ts';
+import { safeParseJsonResponse } from '../lib/safe-json.ts';
 import { ExternalLink, Image as ImageIcon, MessageSquare, Send, Sparkles } from 'lucide-react';
 
 interface AiConciergeAndMoodboardProps {
@@ -103,9 +104,11 @@ export const AiConciergeAndMoodboard: React.FC<AiConciergeAndMoodboardProps> = (
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt: moodPrompt, aspectRatio, highQuality }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Moodboard generation failed');
-      setGeneratedUrl(data.imageDataUrl);
+      const parsed = await safeParseJsonResponse<{ imageDataUrl?: string; error?: string }>(res);
+      if (!res.ok || !parsed.data?.imageDataUrl) {
+        throw new Error(parsed.errorMessage || 'Moodboard generation failed');
+      }
+      setGeneratedUrl(parsed.data.imageDataUrl);
     } catch (err: any) {
       setImgError(err.message || 'Unable to generate moodboard preview');
     } finally {
@@ -134,13 +137,21 @@ export const AiConciergeAndMoodboard: React.FC<AiConciergeAndMoodboardProps> = (
           useSearchGrounding: useSearch && chatMode === 'concierge',
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Chat request failed');
+      const parsed = await safeParseJsonResponse<{
+        text?: string;
+        model?: string;
+        sources?: Array<{ title: string; uri: string }>;
+        error?: string;
+      }>(res);
+      if (!res.ok || !parsed.data) {
+        throw new Error(parsed.errorMessage || 'Chat request failed');
+      }
+      const data = parsed.data;
       setMessages((prev) => [
         ...prev,
         {
           role: 'model',
-          text: data.text,
+          text: data.text || '',
           model: data.model,
           sources: data.sources,
         },
