@@ -8,9 +8,11 @@ import {
 } from 'firebase/auth';
 import {
   doc,
+  type Firestore,
   getDoc,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
   serverTimestamp,
   writeBatch,
 } from 'firebase/firestore';
@@ -19,7 +21,18 @@ import type { UserProfile } from '../types/platform.ts';
 
 const app = getApps().find((a) => a.name === '[DEFAULT]') || initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+let dbInstance: Firestore;
+try {
+  dbInstance = initializeFirestore(
+    app,
+    { experimentalForceLongPolling: true },
+    firebaseConfig.firestoreDatabaseId
+  );
+} catch {
+  dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+export const db = dbInstance;
 
 export enum OperationType {
   CREATE = 'create',
@@ -74,10 +87,21 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      return;
+    } catch (error) {
+      const isOffline =
+        error instanceof Error && error.message.includes('the client is offline');
+      if (!isOffline) {
+        // Permission denied or document missing confirms live backend connectivity
+        return;
+      }
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        continue;
+      }
       console.error('Please check your Firebase configuration.');
     }
   }
